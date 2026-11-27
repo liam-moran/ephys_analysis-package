@@ -206,6 +206,11 @@ def book_flags(rec: dict, clamp_mode: str, cfg: dict) -> list[tuple]:
 
 
 # --------------------------------------------------------------------------- full flag table
+def _text(value) -> str:
+    """Non-empty text, or '' for None / NaN / blank."""
+    return "" if value is None or (isinstance(value, float) and np.isnan(value)) else str(value).strip()
+
+
 def build_flags(recordings: pd.DataFrame, classification: pd.DataFrame, book_issues: pd.DataFrame,
                 unmatched_book: pd.DataFrame, cfg: dict, log=print) -> pd.DataFrame:
     """Combine all flags for the meta-org project into one long table."""
@@ -223,6 +228,12 @@ def build_flags(recordings: pd.DataFrame, classification: pd.DataFrame, book_iss
             _flag(rows, rec, "low_sample_rate", "review", f"{sr:g} Hz")
         if rec.get("match_status") != "matched":
             _flag(rows, rec, f"book_{rec.get('match_status')}", "review", str(rec.get("match_note") or ""))
+        elif _text(rec.get("book_name_normalised")):
+            _flag(rows, rec, "book_name_normalised", "info",
+                  f"file {rec.get('recording_stem')}, book {rec.get('book_name_normalised')}")
+        if _text(rec.get("duplicate_copies")):
+            _flag(rows, rec, "duplicate_file_copy", "info",
+                  f"identical copies counted once: {rec.get('duplicate_copies')}")
         if rec.get("cell_tag_source") != "recording_book":
             _flag(rows, rec, "missing_cell_tag", "review",
                   f"filename candidate: {rec.get('cell_tag_candidate_from_filename')}")
@@ -243,6 +254,9 @@ def build_flags(recordings: pd.DataFrame, classification: pd.DataFrame, book_iss
     for _, i in book_issues.iterrows():
         _flag(rows, {}, "recording_book_" + str(i["issue"]), "review",
               f"sheet {i['sheet']}, row {i['row']}, column {i['column']}: {i['value']}")
+    if cfg.get("_book_others"):
+        _flag(rows, {}, "other_recording_books", "info",
+              f"used {cfg['paths'].get('recording_book_used')} (newest); not used: {', '.join(cfg['_book_others'])}")
     if len(unmatched_book):
         names = ", ".join(map(str, unmatched_book.iloc[:, 0].head(5)))
         _flag(rows, {}, "book_rows_without_abf", "info",

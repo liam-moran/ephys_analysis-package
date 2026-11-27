@@ -54,6 +54,11 @@ Every other review or needs_fix flag gets one row, with the evidence and a **sug
 
 New flags are appended on each run. **Rows you have filled in are never changed.** Invalid entries (unknown action, missing value or note) are reported, and that recording stays pending.
 
+**One exception: re-keying.** If a row's `recording_id` no longer exists (e.g. sheets written before ids became content-based), the row gets the id of the recording with the same `abf_filename`, when exactly one recording has that name.
+- **What changes:** only `recording_id`. The decision, value and note stay as they are.
+- **Before changing anything:** a backup, `decisions_backup_<date>.xlsx`, is written, and every re-keyed row is logged.
+- **Rows that cannot be re-keyed:** logged as warnings and reported by `python -m ephys_analysis.check`.
+
 ### 3–5. Apply, organise, report
 
 - **Recording state:**

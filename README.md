@@ -17,7 +17,7 @@ Analysis of whole-cell patch-clamp recordings (`.abf`) from **PMvDAT+ neurons**:
 ```
 ephys_analysis-package/
 ├── AGENTS.md                  rules for coding agents (+ data/, src/, notebooks/AGENTS.md)
-├── data/                      raw ABFs (one folder per recording day) + recording book: read-only
+├── data/                      raw ABFs (any folders) + recording book: read-only
 ├── 01_ephys_meta-org/         inventory, recording book, protocol, checks → flags
 ├── 02_ephys_anomaly-fix/      auto-resolve + your decisions → analysis-ready, sorted files + issues report
 ├── 03_ephys_membrane-test/    final Cm, Ra, Rt, Rm, tau per recording
@@ -30,7 +30,7 @@ ephys_analysis-package/
 ├── 10_ephys_figures/          publication-style figures + PROVISIONAL paired drug statistics
 ├── src/ephys_analysis/        shared code used by all subprojects
 ├── notebooks/                 exploration / check notebooks (optional)
-├── docs/                      parameter guide (HTML) and its generator
+├── docs/                      SETUP.md (new computer / new data), parameter guide (HTML) and its generator
 └── tests/
 ```
 
@@ -45,21 +45,27 @@ Each subproject folder contains:
 
 In 04–07, spikes are **detected first** and a **detection figure (PNG + SVG) is saved for every recording**. The features are only computed afterwards, from the same spike table, so the detection can be reviewed first.
 
-## Install (once)
+## Install (once per computer)
+
+**Step by step, with fixes for the usual problems** (user name with a space, no admin rights, OneDrive): [`docs/SETUP.md`](docs/SETUP.md). In short:
 
 ```powershell
-conda env create -f environment.yml          # environment: jaap_ephys
+mamba env create -f environment.yml          # environment: jaap_ephys
 conda activate jaap_ephys
-python -m pip install -e .
+python -m pip install -e . --config-settings editable_mode=compat
 python -m pytest -q
+python -m ephys_analysis.check               # preflight check: environment, data, book, decisions
 ```
 
 To open the notebooks in VS Code or JupyterLab, select the **jaap_ephys** Python environment as the kernel.
 
 ## Running from scratch with new data
 
-1. **Copy the data.** Copy each recording day as its own folder into `data/` (e.g. `data/2026-11-26/…abf`), and copy the recording book into `data/`. These files are only ever read. To leave the practice recordings out, move `data/example_data` elsewhere.
-2. **Check the settings** (see "Using the pipeline on a new dataset" below; for more data of the same study, usually only the recording-book file name).
+1. **Copy the data.** Copy the recording folders and the recording book **anywhere under `data/`**, with any folder names, any nesting and any book file name. These files are only ever read.
+   - **Book:** the one used is the workbook with a *Recording Log* sheet (the newest if there are several).
+   - **Identical copies** (e.g. `data/example_data`) are counted once.
+   - Details: [`docs/SETUP.md`](docs/SETUP.md), part B.
+2. **Run the preflight check:** `python -m ephys_analysis.check`. It lists recordings missing from the book, book rows without a Cell Tag and the book it picked.
 3. **Close outputs.** Close any output files open in Excel.
 4. **Run the notebooks in order, cell by cell, reviewing each step:**
    1. `01_ephys_meta-org/meta-org.ipynb`, with `FRESH = True`.
@@ -102,7 +108,7 @@ The pipeline works for **ABF recordings of this lab's protocol types** (membrane
 
 | Where | What | When to change it |
 |---|---|---|
-| `01_ephys_meta-org/config.yaml` | `paths.recording_book` | always: the file name of the new recording book |
+| `01_ephys_meta-org/config.yaml` | `paths.recording_book` | usually never: `auto` finds the book in `data/`. Write a file name only to force a particular book |
 | | `recording_book.sheets`, `.key_column`, `.columns` | if the book's sheet or column names differ (Recording Log, Recording Name, Cell Tag, Animal ID, Slice, Date Recorded, Protocol) |
 | | `expected` | another amplifier or other command sensitivities |
 | | `noise.mains_Hz` | 60 in North America |

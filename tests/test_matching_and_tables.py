@@ -1,8 +1,11 @@
+import os
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
-from ephys_analysis.metadata import build_cell_master, make_recording_id, match_recordings, normalise_key
+from ephys_analysis.metadata import (build_cell_master, find_abf_files, find_recording_book, is_recording_book,
+                                     make_recording_id, match_recordings, normalise_key, sha256_file, unique_files)
 
 
 def recs(*stems, folders=None):
@@ -20,13 +23,67 @@ def test_normalise_key():
     assert normalise_key("X_0001.abf ") == "x_0001"
     assert normalise_key(r"C:\a\X_0001.ABF") == "x_0001"
     assert normalise_key(None) == ""
+    assert normalise_key("20261110_5254_A__0000") == normalise_key("20261110_5254_A_0000")
+    assert normalise_key("c_A_0001") != normalise_key("c_A_0010")
 
 
-def test_recording_id_unique_for_same_filename_in_different_folders(tmp_path):
-    a, b = tmp_path / "day1" / "c_0000.abf", tmp_path / "day2" / "c_0000.abf"
-    assert make_recording_id(a, tmp_path) != make_recording_id(b, tmp_path)
-    assert make_recording_id(a, tmp_path) == make_recording_id(a, tmp_path)
-    assert make_recording_id(a, tmp_path).startswith("c_0000__")
+def test_recording_id_from_content_not_folder(tmp_path):
+    (tmp_path / "day1").mkdir(); (tmp_path / "day2").mkdir(); (tmp_path / "moved").mkdir()
+    a, b, c = tmp_path / "day1" / "c_0000.abf", tmp_path / "day2" / "c_0000.abf", tmp_path / "moved" / "c_0000.abf"
+    a.write_bytes(b"one"); b.write_bytes(b"two"); c.write_bytes(b"one")
+    rid = lambda p: make_recording_id(p, sha256_file(p))
+    assert rid(a) != rid(b)                     # same name, different content: different ids
+    assert rid(a) == rid(c)                     # same content in another folder: same id
+    assert rid(a).startswith("c_0000__") and len(rid(a)) == len("c_0000__") + 8
+
+
+def test_identical_copies_counted_once(tmp_path):
+    for folder, name, data in [("study/day1", "x_0000.abf", b"A"), ("study/day1", "x_0001.abf", b"B"),
+                               ("example", "x_0000.abf", b"A"), ("study/day2", "X_0002.ABF", b"C")]:
+        (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+        (tmp_path / folder / name).write_bytes(data)
+    files = find_abf_files(tmp_path)
+    assert len(files) == 4                      # any depth, any case of the extension
+    kept, copies = unique_files(files, tmp_path, log=lambda *_: None)
+    assert len(kept) == 3
+    assert [v for v in copies.values()] == [["study/day1/x_0000.abf"]]   # first by path is kept
+    assert kept[0][0].parts[-2] == "example"
+
+
+def test_underscore_normalised_match_is_reported():
+    r = recs("d_A__0000", "d_A_0001")
+    b = book([["d_A_0000", "d_A", "M1", "S1", "A1"], ["d_A_0001", "d_A", "M1", "S1", "A3"]])
+    out, unmatched = match_recordings(r, b)
+    out = out.set_index("recording_stem")
+    assert (out["match_status"] == "matched").all() and len(unmatched) == 0
+    assert out.loc["d_A__0000", "book_name_normalised"] == "d_A_0000"
+    assert out.loc["d_A_0001", "book_name_normalised"] == ""
+    assert "underscores" in out.loc["d_A__0000", "match_note"]
+    assert out.loc["d_A__0000", "cell_tag"] == "d_A"
+
+
+def _book_file(path, key="Recording Name", sheet="Recording Log"):
+    pd.DataFrame({key: ["x_0000"], "Cell Tag": ["x"]}).to_excel(path, sheet_name=sheet, index=False)
+
+
+def test_find_recording_book(tmp_path):
+    data = tmp_path / "data"; (data / "sub").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        find_recording_book("auto", data, tmp_path)
+    pd.DataFrame({"a": [1]}).to_excel(data / "other.xlsx", index=False)          # not a book
+    _book_file(data / "sub" / "my book (1).xlsx")
+    p, others, how = find_recording_book("auto", data, tmp_path)
+    assert p.name == "my book (1).xlsx" and others == [] and how == "auto-detected"
+    old = data / "old_book.xlsx"; _book_file(old)
+    os.utime(old, (1_000_000_000, 1_000_000_000))                                   # older
+    p, others, how = find_recording_book("auto", data, tmp_path)
+    assert p.name == "my book (1).xlsx" and [o.name for o in others] == ["old_book.xlsx"] and "newest of 2" in how
+    p, others, how = find_recording_book("data/old_book.xlsx", data, tmp_path)      # named file wins
+    assert p.name == "old_book.xlsx" and how == "named in config"
+    with pytest.raises(FileNotFoundError):
+        find_recording_book("data/missing.xlsx", data, tmp_path)
+    _book_file(data / "wrong_key.xlsx", key="Name")                                 # key column missing
+    assert not is_recording_book(data / "wrong_key.xlsx")
 
 
 def test_match_outcomes():

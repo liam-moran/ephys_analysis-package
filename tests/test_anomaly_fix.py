@@ -77,6 +77,39 @@ def test_decision_sheet_appends_and_preserves(tmp_path):
     assert sheet.loc[0, "value"] == "-12"          # the filled-in decision is untouched
 
 
+def test_old_decisions_rekeyed_by_filename_with_backup(tmp_path):
+    cfg = _cfg(tmp_path)
+    old = flags(("r_spont__oldpath", "book_mentions_current", "review", -10.0))
+    old["abf_filename"] = "r_spont.abf"
+    sheet, _ = af.update_decision_sheet(old, recordings(), cfg, log=lambda *_: None)
+    sheet.loc[0, ["decision", "value", "note"]] = ["bias_current", "-12", "my note"]
+    af.write_decision_sheet(sheet, tmp_path / "decisions.xlsx", cfg)
+    # ids changed: the row is re-keyed by file name, values untouched, a backup is written
+    sheet, n = af.update_decision_sheet(flags(("r_spont", "book_mentions_current", "review", -10.0)),
+                                        recordings(), cfg, log=lambda *_: None)
+    assert n == 0 and len(sheet) == 1
+    assert sheet.loc[0, "recording_id"] == "r_spont"
+    assert list(sheet.loc[0, ["decision", "value", "note"]]) == ["bias_current", "-12", "my note"]
+    assert len(list(tmp_path.glob("decisions_backup_*.xlsx"))) == 1
+
+
+def test_decision_sheet_with_missing_cell_tag(tmp_path):
+    rec = recordings()
+    rec["cell_tag"] = pd.array([pd.NA, "c1", "c1", "c1"], dtype="string")      # not in the book
+    sheet, n = af.update_decision_sheet(flags(("r_spont", "missing_cell_tag", "review", np.nan)), rec,
+                                        _cfg(tmp_path), log=lambda *_: None)
+    assert n == 1 and sheet.loc[0, "cell_tag"] == ""
+
+
+def test_rekey_leaves_unknown_and_ambiguous_rows():
+    rec = pd.DataFrame({"recording_id": ["a__1", "b__1", "b__2"], "abf_filename": ["a.abf", "b.abf", "b.abf"]})
+    sheet = pd.DataFrame({"recording_id": ["a__old", "b__old", "z__old", "a__1"], "flag": ["f"] * 4,
+                          "abf_filename": ["a.abf", "b.abf", "z.abf", "a.abf"]})
+    out, done, left = af.rekey_decisions(sheet, rec)
+    assert list(out["recording_id"]) == ["a__1", "b__old", "z__old", "a__1"]
+    assert len(done) == 1 and len(left) == 2
+
+
 def test_stamp_decisions_fills_only_empty_cells():
     s = pd.DataFrame([
         {"decision": "accept", "decided_by": "", "decided_on": ""},

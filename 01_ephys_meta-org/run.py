@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     log = RunLog(cfg, out)
 
     recordings = meta_org.inventory(cfg, log)
-    recordings, book_issues, unmatched = meta_org.match_book(recordings, cfg)
+    recordings, book_issues, unmatched = meta_org.match_book(recordings, cfg, log)
     classification = meta_org.classify(recordings, cfg)
     noise_tab, noise_flags = meta_org.noise(recordings, classification, cfg, out, log)
     table, flags = meta_org.check(recordings, classification, book_issues, unmatched, cfg, log, noise_flags)

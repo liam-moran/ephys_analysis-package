@@ -13,8 +13,8 @@ import pandas as pd
 from .anomalies import build_flags, flag_summary, recording_status
 from .classification import classify_table
 from .noise import NoiseSettings, noise_table
-from .metadata import (book_columns, build_cell_master, extract_folder, match_recordings, read_recording_book,
-                       sha256_file)
+from .metadata import (book_columns, build_cell_master, extract_folder, find_recording_book, match_recordings,
+                       read_recording_book, sha256_file)
 from .utils import clear_output, load_config, repo_path, stamp, write_csv
 
 PROJECT = "01_ephys_meta-org"
@@ -38,10 +38,26 @@ def inventory(cfg: dict, log=print) -> pd.DataFrame:
     return extract_folder(root, cfg["classification"]["rules"]["flat_command_tolerance"], log=log)
 
 
-def match_book(recordings: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def recording_book_path(cfg: dict, log=print) -> Path:
+    """The recording book: ``paths.recording_book`` if it names a file, else (``auto``) the
+    workbook under ``paths.abf_root`` with a Recording Log sheet (newest if several).
+    The choice is logged and stored in ``cfg['paths']['recording_book_used']`` (run_info.json)."""
+    b = cfg["recording_book"]
+    path, others, how = find_recording_book(cfg["paths"].get("recording_book"),
+                                            repo_path(cfg, cfg["paths"]["abf_root"]), cfg["_repo_root"],
+                                            b["sheets"]["recording_log"], b["key_column"])
+    rel = lambda p: p.resolve().relative_to(Path(cfg["_repo_root"]).resolve()).as_posix() \
+        if p.resolve().is_relative_to(Path(cfg["_repo_root"]).resolve()) else str(p)
+    cfg["paths"]["recording_book_used"] = rel(path)
+    cfg["_book_others"] = [rel(p) for p in others]
+    log(f"Recording book: {rel(path)} ({how})" + (f"; not used: {', '.join(map(rel, others))}" if others else ""))
+    return path
+
+
+def match_book(recordings: pd.DataFrame, cfg: dict, log=print) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Step 2: attach recording-book rows. Returns (recordings, book_issues, unmatched_book_rows)."""
     b = cfg["recording_book"]
-    book, issues = read_recording_book(repo_path(cfg, cfg["paths"]["recording_book"]), b["sheets"], b["error_values"])
+    book, issues = read_recording_book(recording_book_path(cfg, log), b["sheets"], b["error_values"])
     matched, unmatched = match_recordings(recordings, book, b["key_column"], book_columns(cfg))
     return matched, issues, unmatched
 

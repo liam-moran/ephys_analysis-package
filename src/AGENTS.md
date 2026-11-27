@@ -5,7 +5,8 @@ Shared code for all subprojects: `src/ephys_analysis/`. It is deliberately flat,
 | Module | Contents |
 |---|---|
 | `abf.py` | read ABFs (pyABF); channel roles from units; unit conversion; command-waveform summaries |
-| `metadata.py` | recording book, per-ABF metadata, `recording_id`, ABF-to-book matching, cell table |
+| `metadata.py` | recording book (auto-detection), per-ABF metadata, content-based `recording_id`, identical copies, ABF-to-book matching, cell table |
+| `check.py` | read-only preflight check, `python -m ephys_analysis.check`: environment, data folder, book, matching, stale decisions |
 | `classification.py` | protocol classification from ABF evidence; verified copy-sorting |
 | `anomalies.py` | flags: recording-book, amplifier-header and signal checks |
 | `noise.py` | 01 noise QC (spectrum, RMS, mains, low-frequency peaks, artefacts; spectrum figure) and the noise corrections decided in 02 (`correct`: mains sinusoid removal, notch), applied by 04–07 |

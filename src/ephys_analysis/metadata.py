@@ -17,6 +17,49 @@ from .abf import open_abf, readable_dacs, summarise_dac, unit_kind
 # Read the recording book (Excel) without modifying it.
 
 
+def is_recording_book(path: Path | str, log_sheet: str = "Recording Log",
+                      key_column: str = "Recording Name") -> bool:
+    """True if the workbook has the Recording Log sheet with the key column (header only)."""
+    try:
+        with pd.ExcelFile(path) as xls:
+            if log_sheet not in xls.sheet_names:
+                return False
+            cols = [str(c).strip() for c in pd.read_excel(xls, sheet_name=log_sheet, nrows=0).columns]
+        return key_column in cols
+    except Exception:
+        return False
+
+
+def find_recording_book(setting: str | None, search_root: Path, repo_root: Path,
+                        log_sheet: str = "Recording Log",
+                        key_column: str = "Recording Name") -> tuple[Path, list[Path], str]:
+    """The recording book to use.
+
+    ``setting``: ``paths.recording_book`` from the 01 config. A file name (relative to the
+    repository) is used as given. ``auto`` (or empty) searches ``search_root`` recursively for
+    workbooks with the Recording Log sheet and key column; Excel lock files (``~$…``) are skipped.
+    One candidate is used; with several, the most recently modified one, and the others are
+    returned so they can be reported.
+
+    Returns (book path, other candidates, how it was chosen). Raises FileNotFoundError with
+    a plain explanation when nothing is found.
+    """
+    if setting and str(setting).strip().lower() != "auto":
+        p = Path(setting) if Path(setting).is_absolute() else Path(repo_root) / setting
+        if not p.exists():
+            raise FileNotFoundError(f"Recording book not found: {p}. Fix paths.recording_book in "
+                                    "01_ephys_meta-org/config.yaml, or set it to 'auto'.")
+        return p, [], "named in config"
+    cands = [p for p in sorted(Path(search_root).rglob("*.xlsx"))
+             if not p.name.startswith("~$") and is_recording_book(p, log_sheet, key_column)]
+    if not cands:
+        raise FileNotFoundError(f"No recording book found under {search_root}: no .xlsx with a "
+                                f"'{log_sheet}' sheet and a '{key_column}' column. Copy the book into data/.")
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    how = "auto-detected" if len(cands) == 1 else f"auto-detected: newest of {len(cands)} recording books"
+    return cands[0], cands[1:], how
+
+
 def read_recording_book(path: Path | str, sheets: dict[str, str],
                         error_values: list[str] | None = None) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
     """Read the configured sheets as text-preserving DataFrames.
@@ -60,38 +103,41 @@ def sha256_file(path: Path | str, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def make_recording_id(abf_path: Path, abf_root: Path) -> str:
-    """Stable, unique recording identifier: '<stem>__<8-hex hash of relative path>'.
+def make_recording_id(abf_path: Path | str, sha256: str) -> str:
+    """Stable, unique recording identifier: '<stem>__<first 8 hex of the file's SHA-256>'.
 
-    The filename stem keeps it readable; the hash of the path relative to the data
-    root keeps it unique when the same filename exists in different folders.
+    The filename stem keeps it readable; the content hash keeps it unique when the same
+    filename exists with different content, and keeps it the same wherever the file is
+    stored (moving or renaming folders does not change it). Identical copies share it.
     """
-    try:
-        rel = abf_path.resolve().relative_to(abf_root.resolve()).as_posix()
-    except ValueError:
-        rel = abf_path.resolve().as_posix()
-    digest = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:8]
-    return f"{abf_path.stem}__{digest}"
+    return f"{Path(abf_path).stem}__{sha256[:8]}"
 
 
-def extract_abf_metadata(abf_path: Path, abf_root: Path, flat_tol: dict | None = None) -> dict:
+def _relative(path: Path, root: Path) -> str:
+    p, r = Path(path).resolve(), Path(root).resolve()
+    return p.relative_to(r).as_posix() if p.is_relative_to(r) else p.as_posix()
+
+
+def extract_abf_metadata(abf_path: Path, abf_root: Path, flat_tol: dict | None = None,
+                         sha256: str | None = None) -> dict:
     """Header, channel and command-waveform evidence for one ABF.
 
     Returns a flat dict; nested evidence is JSON-encoded so the row stays tabular.
     Read errors are captured in ``read_status``/``read_error`` instead of raising.
+    ``sha256``: the file hash if already computed.
     """
     abf_path = Path(abf_path)
     stat = abf_path.stat()
+    sha = sha256 or sha256_file(abf_path)
     row: dict = {
-        "recording_id": make_recording_id(abf_path, abf_root),
+        "recording_id": make_recording_id(abf_path, sha),
         "abf_filename": abf_path.name,
         "recording_stem": abf_path.stem,
         "original_path": str(abf_path.resolve()),
-        "relative_path": abf_path.resolve().relative_to(abf_root.resolve()).as_posix()
-        if abf_path.resolve().is_relative_to(abf_root.resolve()) else "",
+        "relative_path": _relative(abf_path, abf_root),
         "file_size_bytes": stat.st_size,
         "file_modified": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
-        "sha256": sha256_file(abf_path),
+        "sha256": sha,
     }
     try:
         abf = open_abf(abf_path)
@@ -173,14 +219,43 @@ def amplifier_header_fields(abf) -> dict:
     }
 
 
-def extract_folder(abf_root: Path, flat_tol: dict | None = None, log=print) -> pd.DataFrame:
-    """Extract metadata for every *.abf under ``abf_root`` (recursive, sorted)."""
-    abf_root = Path(abf_root)
-    files = sorted(abf_root.rglob("*.abf"))
-    rows = []
+def find_abf_files(abf_root: Path) -> list[Path]:
+    """Every *.abf under ``abf_root``, any folder names and depth (sorted by path)."""
+    return sorted(p for p in Path(abf_root).rglob("*") if p.is_file() and p.suffix.lower() == ".abf")
+
+
+def unique_files(files: list[Path], abf_root: Path, log=print) -> tuple[list[tuple[Path, str]], dict[str, list[str]]]:
+    """Hash every file (SHA-256) and keep one per content: the first by path.
+
+    Returns ([(path, sha256), ...] of the kept files, {sha256: [relative paths of the other copies]}).
+    Byte-identical copies (e.g. an example folder that repeats files of the study) are one recording.
+    """
+    kept, copies = [], {}
     for i, f in enumerate(files, 1):
-        log(f"[{i}/{len(files)}] metadata: {f.name}")
-        rows.append(extract_abf_metadata(f, abf_root, flat_tol))
+        log(f"[{i}/{len(files)}] hash: {f.name}")
+        sha = sha256_file(f)
+        if sha in copies:
+            copies[sha].append(_relative(f, abf_root))
+        else:
+            copies[sha] = []
+            kept.append((f, sha))
+    return kept, {k: v for k, v in copies.items() if v}
+
+
+def extract_folder(abf_root: Path, flat_tol: dict | None = None, log=print) -> pd.DataFrame:
+    """Extract metadata for every *.abf under ``abf_root`` (recursive, sorted), one row per
+    unique file content. ``duplicate_copies`` lists the paths of identical copies that were
+    not read again; ``duplicate_filename`` marks different files with the same name."""
+    abf_root = Path(abf_root)
+    kept, copies = unique_files(find_abf_files(abf_root), abf_root, log=log)
+    rows = []
+    for i, (f, sha) in enumerate(kept, 1):
+        log(f"[{i}/{len(kept)}] metadata: {f.name}")
+        row = extract_abf_metadata(f, abf_root, flat_tol, sha256=sha)
+        row["duplicate_copies"] = "; ".join(copies.get(sha, []))
+        rows.append(row)
+    if copies:
+        log(f"{sum(map(len, copies.values()))} identical copies counted once (see duplicate_copies)")
     df = pd.DataFrame(rows)
     if not df.empty:
         dup = df["abf_filename"].duplicated(keep=False)
@@ -210,13 +285,22 @@ def book_columns(cfg: dict | None) -> dict:
     return {**DEFAULT_BOOK_COLUMNS, **cols}
 
 
-def normalise_key(value) -> str:
+def _plain_key(value) -> str:
+    """File or book name without folder, '.abf', surrounding spaces and case."""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return ""
     text = Path(str(value).strip()).name
     if text.lower().endswith(".abf"):
         text = text[:-4]
     return text.strip().lower()
+
+
+def normalise_key(value) -> str:
+    """Matching key for ABF names and the book's Recording Name: no folder, no '.abf', case
+    ignored, and repeated underscores read as one (Clampex writes 'A__0000' when a name
+    field is empty, the book usually 'A_0000'). A match that needed the underscore rule is
+    reported (``book_name_normalised``)."""
+    return re.sub(r"_+", "_", _plain_key(value))
 
 
 def filename_cell_tag_candidate(stem: str) -> str:
@@ -270,7 +354,13 @@ def match_recordings(recordings: pd.DataFrame, book: dict[str, pd.DataFrame],
     unique_log = log[log["_key"].map(book_key_counts) == 1]
     mergeable = rec["match_status"] == "matched"
     merged = rec[mergeable].merge(unique_log, on="_key", how="left", validate="one_to_one")
+    # Matches that needed the underscore rule: keep both names visible.
+    differs = merged["recording_stem"].map(_plain_key) != merged[key_column].map(_plain_key)
+    merged["book_name_normalised"] = merged[key_column].astype(str).where(differs, "")
+    merged.loc[differs, "match_note"] = ("matched after reading repeated underscores as one (book: "
+                                         + merged.loc[differs, key_column].astype(str) + ")")
     rec = pd.concat([merged, rec[~mergeable]], ignore_index=True)
+    rec["book_name_normalised"] = rec["book_name_normalised"].fillna("")
 
     # Animals (one row per animal) and Slices (one row per animal + slice).
     col = {**DEFAULT_BOOK_COLUMNS, **(columns or {})}

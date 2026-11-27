@@ -38,7 +38,7 @@ Each subproject folder contains only `README.md`, one step-by-step notebook, `co
 1. **Raw data are read-only.** Never modify, move, rename or overwrite ABFs or the recording book. Corrections are recorded, never applied to the files. Sorting (in 02, ready files only) makes SHA-256-verified copies.
 2. **Flag, never delete.** Every flag has a severity (`needs_fix` / `review` / `info`) and a reason. Only the documented auto-resolution rules may resolve a flag without a user decision; every resolution appears in the issues report.
 3. **The ABF decides the protocol, not the label.** Infer clamp mode from channel units. Never assume ADC 0 or DAC 0. Never classify from filenames. Ambiguous or mismatched files go to review.
-4. **Identifiers.** `recording_id = <stem>__<hash of relative path>`. `cell_tag` comes only from the recording book. Never invent metadata. Never average repeated recordings silently.
+4. **Identifiers.** `recording_id = <stem>__<first 8 hex of the file's SHA-256>`, so it does not depend on folders; byte-identical copies are one recording (flagged `info`). `cell_tag` comes only from the recording book. File names are matched to the book's Recording Name ignoring case, `.abf` and repeated underscores (such matches are flagged `info`). Never invent metadata. Never average repeated recordings silently.
 5. **No silent overwrites.** Outputs are replaced only with `--overwrite` / `--fresh` (02 rebuilds its output from 01 and the decisions on every run). Never overwrite filled-in decisions.
 6. **Configuration over code.** Thresholds and windows live in the subproject's `config.yaml`.
 7. **Validation means reference data.** Passing synthetic tests is not scientific validation. Ask when a scientific definition is ambiguous (e.g. spike threshold, membrane-test model); do not pick one arbitrarily.
@@ -50,6 +50,7 @@ Each subproject folder contains only `README.md`, one step-by-step notebook, `co
 conda activate jaap_ephys          # or call the jaap_ephys environment's python directly
 python -m pip install -e .
 python -m pytest -q
+python -m ephys_analysis.check     # read-only preflight: environment, data, book, decisions
 python 01_ephys_meta-org/run.py [--fresh]
 python 02_ephys_anomaly-fix/run.py [--fresh]
 python 03_ephys_membrane-test/run.py [--overwrite] [--figures]

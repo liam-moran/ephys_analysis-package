@@ -14,7 +14,9 @@ dist/
 .env
 .env.*
 
-# Raw data and recording books: never commit
+# Raw data and recording books: never commit (everything in data/ except its AGENTS.md)
+data/*
+!data/AGENTS.md
 *.abf
 *.xlsx
 *.xls

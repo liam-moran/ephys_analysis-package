@@ -30,7 +30,7 @@ def main(argv=None) -> int:
 
     auto = af.auto_resolve(recordings, flags, cfg)
     log(f"auto-resolved: {len(auto)} issues")
-    sheet, n_new = af.update_decision_sheet(af.pending_flags(flags, auto), recordings, cfg)
+    sheet, n_new = af.update_decision_sheet(af.pending_flags(flags, auto), recordings, cfg, log)
     sheet = af.validate_decisions(sheet, cfg)
     log(f"decision sheet: {n_new} new rows; {(sheet['decision_status'] == '').sum()} undecided; "
         f"{sheet['decision_status'].str.startswith('invalid').sum()} invalid")

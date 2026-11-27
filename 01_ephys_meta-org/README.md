@@ -22,7 +22,13 @@ Settings are in `config.yaml`: data paths, recording-book sheets, classification
    - a summary of the command waveform;
    - the amplifier telegraph settings;
    - a SHA-256 fingerprint of the file.
-2. **Recording book.** Matches each ABF to the Recording Log by file name. The Cell Tag is taken only from the book, and duplicates are never guessed.
+
+   The folder names and nesting under `data/` do not matter.
+   - **`recording_id`** = `<file name>__<first 8 hex of the SHA-256>`: the same wherever the file is stored.
+   - **Byte-identical copies** (e.g. `example_data` repeating study files) are read once; the other paths are listed in `duplicate_copies`.
+2. **Recording book.** `paths.recording_book: auto` uses the `.xlsx` under `data/` that has a Recording Log sheet with a Recording Name column; with several, the most recently modified one (the others are flagged `info`). A file name in the config overrides this. The book used is logged and saved in `run_info.json` (`recording_book_used`).
+   - **Matching:** each ABF is matched to the Recording Log by file name, ignoring case, `.abf` and repeated underscores (Clampex `A__0000` = book `A_0000`; such matches are flagged `info`).
+   - **Cell Tag:** taken only from the book, and duplicates are never guessed.
 3. **Protocol.** The ABF decides; the label is only compared afterwards.
    - The clamp mode comes from the channel units: pA means voltage clamp, mV means current clamp.
    - The protocol family comes from the command waveform:
@@ -57,6 +63,9 @@ Every flag has a **severity**:
 |---|---|---|---|
 | Recording book | each ABF has exactly one Recording Log row | `book_unmatched_abf`, `book_duplicate_book_entry`, `book_duplicate_filename` | review |
 | Recording book | Cell Tag present | `missing_cell_tag` | review |
+| Recording book | file name and Recording Name identical (not only after reading repeated underscores as one) | `book_name_normalised` | info |
+| Recording book | only one recording book in `data/` (else the newest is used) | `other_recording_books` | info |
+| Files | no byte-identical copies under `data/` (copies are counted once) | `duplicate_file_copy` | info |
 | Recording book | protocol label agrees with the acquisition | `protocol_mismatch` / `_ambiguous` / `_unsupported` | review |
 | Recording book | 'Date Recorded' equals the ABF date | `book_date_mismatch` | review |
 | Recording book | in current clamp, no comment mentions current set on the amplifier (e.g. "-10pA holding"); the value is parsed | `book_mentions_current` | review |

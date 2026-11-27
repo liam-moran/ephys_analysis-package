@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -124,11 +125,46 @@ def read_decision_sheet(path: Path) -> pd.DataFrame:
     return sheet[SHEET_COLUMNS]
 
 
-def update_decision_sheet(pending: pd.DataFrame, recordings: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, int]:
+def rekey_decisions(sheet: pd.DataFrame, recordings: pd.DataFrame) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Carry decisions over when ``recording_id``s changed (e.g. from the old path-based ids to
+    content-based ids). A row whose id is no longer among the recordings gets the id of the
+    recording with the same ``abf_filename``, if exactly one recording has that name. Only the
+    ``recording_id`` column changes. Returns (sheet, re-keyed notes, rows that could not be re-keyed)."""
+    sheet = sheet.copy()
+    ids = set(recordings["recording_id"])
+    by_name = recordings.groupby("abf_filename")["recording_id"].apply(list).to_dict()
+    done, left = [], []
+    for i, r in sheet.iterrows():
+        if not r["recording_id"] or r["recording_id"] in ids:
+            continue
+        cands = by_name.get(r["abf_filename"], [])
+        if len(cands) == 1:
+            done.append(f"{r['recording_id']} -> {cands[0]} ({r['flag']})")
+            sheet.at[i, "recording_id"] = cands[0]
+        else:
+            left.append(f"{r['recording_id']} ({r['abf_filename']}, {r['flag']}): "
+                        f"{'no recording with this file name' if not cands else f'{len(cands)} recordings share this name'}")
+    return sheet, done, left
+
+
+def update_decision_sheet(pending: pd.DataFrame, recordings: pd.DataFrame, cfg: dict,
+                          log=print) -> tuple[pd.DataFrame, int]:
     """Append a row for every pending flag that is not yet on the sheet. Rows already on the
-    sheet are never changed. Writes the sheet (Excel, with dropdowns) and returns (sheet, n_added)."""
+    sheet are never changed, except that rows whose ``recording_id`` no longer exists are re-keyed
+    by file name (``rekey_decisions``; a backup of the sheet is written first). Writes the sheet
+    (Excel, with dropdowns) and returns (sheet, n_added)."""
     path = repo_path(cfg, cfg["decision_sheet"])
     sheet = read_decision_sheet(path)
+    sheet, rekeyed, left = rekey_decisions(sheet, recordings)
+    if rekeyed:
+        backup = path.with_name(f"{path.stem}_backup_{date.today().isoformat()}{path.suffix}")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+        log(f"decision sheet: {len(rekeyed)} rows re-keyed to new recording_ids (backup: {backup.name})")
+        for line in rekeyed:
+            log(f"  re-keyed {line}")
+    for line in left:
+        log(f"decision sheet: WARNING, decision no longer matches a recording: {line}")
     have = set(zip(sheet["recording_id"], sheet["flag"]))
     info = recordings.set_index("recording_id")
     new = []
@@ -137,13 +173,14 @@ def update_decision_sheet(pending: pd.DataFrame, recordings: pd.DataFrame, cfg: 
             continue
         a = cfg["actions"].get(f["flag"], {"suggest": "accept", "allowed": ["accept", "exclude"]})
         r = info.loc[f["recording_id"]] if f["recording_id"] in info.index else {}
+        txt = lambda key: "" if pd.isna(r.get(key, "")) else str(r.get(key, ""))   # empty Cell Tag etc.
         suggested_value = ""
         if a["suggest"] == "relabel":
-            suggested_value = str(r.get("abf_family", "") or "")
+            suggested_value = txt("abf_family")
         elif a["suggest"] in ("bias_current", "rescale") and pd.notna(f.get("value")):
             suggested_value = f"{float(f['value']):g}"
         new.append({"recording_id": f["recording_id"], "abf_filename": f["abf_filename"],
-                    "cell_tag": str(r.get("cell_tag", "") or ""), "protocol": str(r.get("abf_family", "") or ""),
+                    "cell_tag": txt("cell_tag"), "protocol": txt("abf_family"),
                     "flag": f["flag"], "severity": f["severity"], "detail": f["detail"],
                     "suggested_action": a["suggest"], "suggested_value": suggested_value,
                     "allowed_actions": ", ".join(a["allowed"]),
@@ -293,7 +330,8 @@ def corrections_for(rec: pd.Series, actions: dict, noise_cfg: dict | None = None
     family = actions.get("relabel") or (abf_family if isinstance(abf_family, str) else "")
     v_adc = next((i for i, k in enumerate(kinds) if k == "voltage"), None)
     i_adc = next((i for i, k in enumerate(kinds) if k == "current"), None)
-    dacs = [d for d in str(rec.get("command_dac") or "").split(",") if d.strip().isdigit()]
+    cmd = rec.get("command_dac")
+    dacs = [d for d in ("" if pd.isna(cmd) else str(cmd)).split(",") if d.strip().isdigit()]
     if "command_as_current" in actions:
         current = f"command_DAC{dacs[0]}" if dacs else "command"
     elif "voltage_only" in actions:
