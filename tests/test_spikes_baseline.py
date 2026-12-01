@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ephys_analysis.baseline import BaselineSettings, analysis_window, baseline_features, classify_firing
+from ephys_analysis.baseline import (BaselineSettings, analysis_window, baseline_features, classify_firing, mean_waveform,
+                                     waveform_spikes)
 from ephys_analysis.spikes import SpikeSettings, detect_spikes, isi_stats, spike_mask
 
 FS = 10_000.0
@@ -122,3 +123,24 @@ def test_baseline_features_silent_recording():
     assert f["firing_class"] == "silent" and f["n_spikes"] == 0 and f["firing_rate_Hz"] == 0
     assert f["vm_baseline_mV"] == pytest.approx(-62.0, abs=0.1)
     assert np.isnan(f["isi_cv"]) and np.isnan(f["ap_threshold_mV"])
+
+
+def test_mean_waveform_of_identical_spikes_and_isolation():
+    # spikes at 1, 2.5, 4 s are isolated; 4.3 s follows 0.3 s after the previous one (< 0.5 s): left out
+    t, v = _trace([1.0, 2.5, 4.0, 4.3, 7.2])
+    s = detect_spikes(t, v)
+    bs = BaselineSettings()
+    use = waveform_spikes(s, bs)
+    assert len(s) == 5 and len(use) == 4
+    m = mean_waveform(t, v, s, bs)
+    assert (m["n_spikes"] == 4).all()
+    assert m["t_ms"].iloc[0] == pytest.approx(-5) and m["t_ms"].iloc[-1] == pytest.approx(15)
+    assert m["v_mV"].max() == pytest.approx(40.0, abs=1.0)                 # the constructed peak
+    one = mean_waveform(t, v, s.iloc[[0]], bs)                            # identical spikes: mean = one spike
+    assert np.allclose(m["v_mV"], one["v_mV"], atol=0.3)
+
+
+def test_mean_waveform_silent_recording_is_empty():
+    t, v = _trace([])
+    s = detect_spikes(t, v)
+    assert mean_waveform(t, v, s, BaselineSettings()).empty

@@ -13,6 +13,8 @@ baseline:
   exclude_before_ms: 5           # Vm: remove each spike from 5 ms before threshold ...
   exclude_after_ms: 50           # ... to 50 ms after threshold (covers the AHP trough)
   isolated_min_isi_s: 0.5        # AP waveform: only spikes >= 0.5 s after the previous one
+  ap_pre_ms: 5                   # mean AP per recording (ap_waveforms.csv): 5 ms before threshold ...
+  ap_post_ms: 15                 # ... to 15 ms after
 
 # Spike detection and waveform (src/ephys_analysis/spikes.py; adapted from Allen IPFX)
 spikes:

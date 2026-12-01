@@ -23,6 +23,7 @@ Input is `02_ephys_anomaly-fix/output/analysis_ready.csv`, recordings with `fami
 | `spikes.csv` | step 1: one row per detected spike: threshold, peak, amplitude, half-width, upstroke, downstroke, AHP, ISI before, flags |
 | `detection.csv` | step 1: one row per recording: spike count, flagged spikes, recording flags, figure path |
 | `baseline_features.csv` | step 2: one row per recording (columns below) |
+| `ap_waveforms.csv` | step 3: the mean AP of each recording with spikes: the same valid, isolated spikes as the `ap_*` columns, aligned at threshold, 5 ms before to 15 ms after (`ap_pre_ms`, `ap_post_ms`); columns `t_ms`, `v_mV`, `dvdt_mV_ms` (mean dV/dt), `n_spikes`. Used for the average AP and phase plane in 10 (`fig4_ap`) |
 | `log.txt`, `run_info.json` | run log and provenance |
 
 | Column | Meaning |

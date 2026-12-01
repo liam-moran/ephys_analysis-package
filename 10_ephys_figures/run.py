@@ -4,7 +4,7 @@ Needs the outputs of 02 and 05-08. Step by step: open figures.ipynb.
     python 10_ephys_figures/run.py              # refuses to overwrite
     python 10_ephys_figures/run.py --overwrite
 
-Output: output/figures/fig1_examples ... fig6_drug_<condition> (+ fig7_estimation_<condition> if enabled; PNG + SVG), output/summary_table.csv,
+Output: output/figures/fig1_examples ... fig9_class_<condition> (fig7 only if enabled; PNG + SVG), output/summary_table.csv,
 output/drug_stats.csv, output/drug_responders.csv (both PROVISIONAL).
 """
 
@@ -50,7 +50,7 @@ def main(argv=None) -> int:
     labels = cell_labels(summary, cfg["labels"])
     log(f"{len(summary)} cells")
 
-    table = fg.summary_table(summary, cfg["properties"] + cfg["ap_properties"])
+    table = fg.summary_table(summary, cfg["properties"] + cfg["ap_properties"] + cfg.get("baseline_ap_properties", []))
     s = DrugStatsSettings.from_config(cfg["drug_stats"])
     stats_df, resp = (drug_statistics(data["tc_summary"], data["tc_bins"], s, selection, summary)
                       if not data["tc_summary"].empty else (None, None))
@@ -60,8 +60,8 @@ def main(argv=None) -> int:
                     cfg.get("example_spontaneous_s", 30))
     fg.fig_labels(labels, figs / "fig2_labels", fmt)
     fg.fig_properties(summary, labels, cfg["properties"], figs / "fig3_properties", fmt)
-    fg.fig_ap(data["waves"], summary, labels, fg.recordings_of(selection, "ramp"), cfg["ap_properties"],
-              figs / "fig4_ap", fmt)
+    fg.fig_ap(data["waves"], summary, labels, fg.recordings_of(selection, "baseline"),
+              cfg.get("baseline_ap_properties", []), figs / "fig4_ap", fmt, cfg.get("ap_min_spikes", 10))
     fg.fig_excitability(data["step_sweeps"], summary, labels, fg.recordings_of(selection, "steps"),
                         figs / "fig5_excitability", fmt)
     if stats_df is not None:
@@ -73,13 +73,19 @@ def main(argv=None) -> int:
             if s.estimation_secondary:
                 fg.fig_estimation_secondary(cond, g, labels, list(s.secondary), s,
                                             figs / f"fig7_estimation_{condition_slug(cond)}", fmt)
-            log(f"fig6 {cond}: {g['cell_tag'].nunique()} cells")
+            ex = fg.timecourse_example(g, cfg.get("timecourse_example", "auto"))
+            ex_rid = g.loc[g["cell_tag"] == ex, "recording_id"]
+            ex_row = data["ready"][data["ready"]["recording_id"].isin(ex_rid.head(1))]
+            fg.fig_timecourse(cond, g, ex_row.iloc[0].to_dict() if len(ex_row) else None, labels,
+                              figs / f"fig8_timecourse_{condition_slug(cond)}", fmt)
+            fg.fig_class_effects(cond, g, labels, figs / f"fig9_class_{condition_slug(cond)}", fmt)
+            log(f"fig6, fig8, fig9 {cond}: {g['cell_tag'].nunique()} cells (example {ex})")
     write_csv(stamp(table, log.run_id), targets[0])
     if stats_df is not None:
         write_csv(stamp(stats_df, log.run_id), targets[1])
         write_csv(stamp(resp, log.run_id), targets[2])
         log("drug statistics written: PROVISIONAL, review before reporting")
-    log("written: figures fig1-fig7, " + ", ".join(t.name for t in targets))
+    log("written: figures fig1-fig9, " + ", ".join(t.name for t in targets))
     log.finish(targets)
     return 0
 

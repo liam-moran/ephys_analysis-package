@@ -70,7 +70,13 @@ def test_summary_table_known_values():
 def test_cell_mean_waveforms_and_alignment():
     summary, sel, steps, waves, tcs, bins = synthetic(3)
     cw = fg.cell_mean_waveforms(waves, fg.recordings_of(sel, "ramp"))
-    assert cw["cell_tag"].nunique() == 3 and len(cw) == 3 * 201
+    assert cw["cell_tag"].nunique() == 3 and len(cw) == 3 * 401          # -5..15 ms on a 0.05 ms grid
+    assert (cw["n_spikes"] == 2).all()                                   # 2 sweeps per cell
+    g = cw[cw["cell_tag"] == "C00"].set_index("t_ms")
+    t = np.array([-5.0, 1.2, 15.0])
+    expected = -40 + 85 * np.exp(-((t - 1.2) / 0.8) ** 2) - 12 * (t > 2) * np.exp(-(t - 2) / 8)
+    assert g.loc[t, "v_mV"].to_numpy() == pytest.approx(expected, abs=1e-6)   # grid points on samples: exact
+    assert fg.cell_mean_waveforms(waves, fg.recordings_of(sel, "ramp"), min_spikes=3).empty
     tcx = fg.aligned_timecourse(tcs, bins)
     near0 = tcx[(tcx["t_s"] >= -100) & (tcx["t_s"] <= -20)]["dvm_mV"].abs()
     assert near0.max() < 1.5                                            # baseline-subtracted before the tag
@@ -83,14 +89,32 @@ def test_every_figure_is_written(tmp_path, n):
     labels = cell_labels(summary, RULES)
     fg.fig_labels(labels, tmp_path / "f2")
     fg.fig_properties(summary, labels, PROPS, tmp_path / "f3")
-    fg.fig_ap(waves, summary, labels, fg.recordings_of(sel, "ramp"), AP, tmp_path / "f4")
+    fg.fig_ap(waves, summary, labels, fg.recordings_of(sel, "ramp"), AP, tmp_path / "f4", min_spikes=2)
+    fg.fig_ap(waves, summary, labels, fg.recordings_of(sel, "ramp"), AP, tmp_path / "f4_none", min_spikes=10)
     fg.fig_excitability(steps, summary, labels, fg.recordings_of(sel, "steps"), tmp_path / "f5")
     s = DrugStatsSettings(n_boot=500)
     st, _ = drug_statistics(tcs, bins, s, sel, summary)
     apps = select_applications(tcs, sel)
     fg.fig_drug("5-HT", apps, bins, labels, st, (60, 260), tmp_path / "f6", sham=peak_sham_table(apps, bins, s))
-    for f in ("f2", "f3", "f4", "f5", "f6"):
+    fg.fig_timecourse("5-HT", apps, None, labels, tmp_path / "f8")
+    fg.fig_class_effects("5-HT", apps, labels, tmp_path / "f9")
+    for f in ("f2", "f3", "f4", "f4_none", "f5", "f6", "f8", "f9"):
         assert (tmp_path / f"{f}.png").exists() and (tmp_path / f"{f}.svg").exists()
+
+
+def test_period_values_and_example_choice():
+    apps = pd.DataFrame({"cell_tag": ["a", "b", "c"], "layered": [False] * 3,
+                         "baseline_vm_baseline_mV": [-50.0, -60, -55], "drug_vm_baseline_mV": [-55.0, -61, -65],
+                         "washout_vm_baseline_mV": [-51.0, np.nan, -56],
+                         "delta_drug_vm_baseline_mV": [-5.0, -1, -10]})
+    v = fg.period_values(apps, "vm_baseline_mV", "5-HT")
+    assert list(v.columns) == ["baseline", "5-HT", "washout"] and v.loc["b", "washout"] != v.loc["b", "washout"]
+    assert fg.timecourse_example(apps) == "a"                    # ΔVm -5 is the median
+    assert fg.timecourse_example(apps, "c") == "c"
+    apps["layered"] = [True, False, False]
+    apps["pre_tag_vm_baseline_mV"] = [-52.0, -60, -55]
+    assert fg.period_values(apps, "vm_baseline_mV")["pre-tag"].tolist() == [-52.0, -60, -55]
+    assert fg._short("20261026_7503_A") == "7503_A" and fg._short("C01") == "C01"
 
 
 def test_examples_on_real_files(example_abf, tmp_path):

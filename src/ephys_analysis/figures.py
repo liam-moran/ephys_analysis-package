@@ -8,11 +8,13 @@ PROVISIONAL paired drug tests (drug_stats.py), marked as such on the figure.
     fig1_examples       example traces: silent and tonic spontaneous, step family, ramp
     fig2_labels         silent / tonic, block, rebound: stacked count bars + cell x label dot matrix
     fig3_properties     passive and firing properties: one dot per cell, median and IQR
-    fig4_ap             AP at ramp rheobase: average waveform, phase plane, AP properties
+    fig4_ap             spontaneous AP (04, tonic cells): average waveform, phase plane, AP properties
     fig5_excitability   F-I per cell, block onset (censored above the largest step), rebound vs sag
     fig6_drug_<cond>    per drug condition: dVm timecourse, paired estimation plot (DABEST style:
                         effect size + bootstrap 95 % CI as the headline), peak vs sham peak
     fig7_estimation_<cond>  optional: estimation plot per secondary outcome
+    fig8_timecourse_<cond>  example trace + Vm and firing rate per period (lines per cell, mean +- SEM)
+    fig9_class_<cond>       response by firing class at rest (04), every cell labelled; descriptive
     summary_table       n, mean +- SD, median [IQR], range per property
 """
 
@@ -178,22 +180,44 @@ def fig_properties(summary: pd.DataFrame, labels: pd.DataFrame, props: list[dict
     return _finish(fig, out_stem, formats)
 
 
-def cell_mean_waveforms(waves: pd.DataFrame, rec_to_cell: dict) -> pd.DataFrame:
-    """Mean AP waveform per cell (over its sweeps): columns cell_tag, t_ms, v_mV, dvdt_mV_ms."""
+def cell_mean_waveforms(waves: pd.DataFrame, rec_to_cell: dict, min_spikes: int = 0,
+                        step_ms: float = 0.05) -> pd.DataFrame:
+    """Mean AP waveform per cell on a common time grid: columns cell_tag, t_ms, v_mV, dvdt_mV_ms, n_spikes.
+
+    ``waves``: long table (recording_id, t_ms from threshold, v_mV, dvdt_mV_ms; optional n_spikes =
+    spikes averaged in that recording). Only recordings in ``rec_to_cell`` with >= ``min_spikes``
+    spikes are used. Each cell's recordings are averaged, then interpolated (linear) onto a grid of
+    ``step_ms`` so cells sampled at different rates can be averaged without jagged edges."""
+    cols = ["cell_tag", "t_ms", "v_mV", "dvdt_mV_ms", "n_spikes"]
+    if waves.empty or "recording_id" not in waves:
+        return pd.DataFrame(columns=cols)
     w = waves[waves["recording_id"].isin(rec_to_cell)].copy()
+    if "n_spikes" not in w:
+        w["n_spikes"] = w.groupby("recording_id")["sweep"].transform("nunique") if "sweep" in w else 1
+    w = w[w["n_spikes"] >= min_spikes]
     if w.empty:
-        return pd.DataFrame(columns=["cell_tag", "t_ms", "v_mV", "dvdt_mV_ms"])
+        return pd.DataFrame(columns=cols)
     w["cell_tag"] = w["recording_id"].map(rec_to_cell)
     w["t_ms"] = w["t_ms"].round(4)
-    return w.groupby(["cell_tag", "t_ms"], as_index=False)[["v_mV", "dvdt_mV_ms"]].mean()
+    rows = []
+    for c, g in w.groupby("cell_tag"):
+        n = int(g.groupby("recording_id")["n_spikes"].first().sum())
+        m = g.groupby("t_ms")[["v_mV", "dvdt_mV_ms"]].mean()
+        grid = np.round(np.arange(np.ceil(m.index.min() / step_ms) * step_ms, m.index.max() + 1e-9, step_ms), 4)
+        rows.append(pd.DataFrame({"cell_tag": c, "t_ms": grid,
+                                  "v_mV": np.interp(grid, m.index, m["v_mV"]),
+                                  "dvdt_mV_ms": np.interp(grid, m.index, m["dvdt_mV_ms"]), "n_spikes": n}))
+    return pd.concat(rows, ignore_index=True)
 
 
 def fig_ap(waves: pd.DataFrame, summary: pd.DataFrame, labels: pd.DataFrame, rec_to_cell: dict, ap_props: list[dict],
-           out_stem: Path | None = None, formats=("png", "svg")):
-    """Average AP aligned at threshold and phase plane (each cell thin, mean bold), plus
-    strips of the AP properties (``ap_props``)."""
+           out_stem: Path | None = None, formats=("png", "svg"), min_spikes: int = 10):
+    """Average spontaneous AP and phase plane, from the 04 baseline recording of each cell that
+    fired >= ``min_spikes`` valid, isolated spikes (04 ``ap_waveforms.csv``): each cell thin (n spikes
+    in the legend), mean of cells bold. Below: strips of the AP properties (``ap_props``, the 04
+    medians of the same spikes) for the same cells."""
     plt = _plt(out_stem is not None)
-    cw = cell_mean_waveforms(waves, rec_to_cell)
+    cw = cell_mean_waveforms(waves, rec_to_cell, min_spikes)
     fig = plt.figure(figsize=(7.2, 5.4), constrained_layout=True)
     gs = fig.add_gridspec(2, max(len(ap_props), 2))
     half = max(len(ap_props), 2) // 2
@@ -202,26 +226,33 @@ def fig_ap(waves: pd.DataFrame, summary: pd.DataFrame, labels: pd.DataFrame, rec
     cells = list(cw["cell_tag"].unique())
     for c in cells:
         g = cw[cw["cell_tag"] == c]
-        ax_w.plot(g["t_ms"], g["v_mV"], color=_colour(labels, c), lw=0.7, alpha=0.6)
+        ax_w.plot(g["t_ms"], g["v_mV"], color=_colour(labels, c), lw=0.7, alpha=0.6,
+                  label=f"{_short(c)} ({int(g['n_spikes'].iloc[0])})")
         ax_p.plot(g["v_mV"], g["dvdt_mV_ms"], color=_colour(labels, c), lw=0.7, alpha=0.6)
     if cells:
-        m = cw.groupby("t_ms")[["v_mV", "dvdt_mV_ms"]].mean().reset_index()
-        ax_w.plot(m["t_ms"], m["v_mV"], color="k", lw=1.8, label="mean")
-        ax_p.plot(m["v_mV"], m["dvdt_mV_ms"], color="k", lw=1.8)
-        ax_w.legend(frameon=False)
+        m = cw.pivot_table(index="t_ms", columns="cell_tag", values=["v_mV", "dvdt_mV_ms"]).dropna()
+        mv, md = m["v_mV"].mean(axis=1), m["dvdt_mV_ms"].mean(axis=1)
+        ax_w.plot(mv.index, mv.values, color="k", lw=1.8, label="mean")
+        ax_p.plot(mv.values, md.values, color="k", lw=1.8)
+        ax_w.legend(frameon=False, fontsize=5.5, title="cell (spikes)", title_fontsize=6)
+    else:
+        for ax in (ax_w, ax_p):
+            ax.text(0.5, 0.5, f"no cell with >= {min_spikes} spontaneous spikes", ha="center", transform=ax.transAxes)
     ax_w.axvline(0, color="0.6", lw=0.6, ls=":")
     ax_w.set_xlabel("Time from threshold (ms)")
     ax_w.set_ylabel("Vm (mV)")
-    ax_w.set_title(f"AP at ramp rheobase (n = {len(cells)} cells)")
+    ax_w.set_title(f"Spontaneous AP (n = {len(cells)} cells)")
     ax_p.set_xlabel("Vm (mV)")
     ax_p.set_ylabel("dV/dt (mV/ms)")
     ax_p.set_title("Phase plane")
     s = summary.set_index("cell_tag")
+    s = s[s.index.isin(cells)]
     for k, p in enumerate(ap_props):
         ax = fig.add_subplot(gs[1, k])
         strip(ax, s[p["column"]] if p["column"] in s else pd.Series(dtype=float), labels, p["label"], seed=k)
-    fig.suptitle("First valid up-ramp spike of each quiet ramp sweep, averaged per cell (blue silent, red tonic)",
-                 fontsize=8)
+    fig.suptitle(f"Valid, isolated spontaneous spikes in the 04 baseline window, averaged per cell "
+                 f"(cells with >= {min_spikes} spikes; bold = mean of cells)", fontsize=8)
+    _note(fig, ljp_note(), height=0.035)
     return _finish(fig, out_stem, formats)
 
 
@@ -408,6 +439,161 @@ def fig_estimation_secondary(condition: str, apps: pd.DataFrame, labels: pd.Data
     fig.suptitle(f"{condition}: secondary outcomes (exploratory)", fontsize=8)
     _note(fig, f"{CAVEAT}. Paired difference drug − {ref.replace('_', '-')}: dot = mean, bar = 95 % CI, grey = bootstrap "
                "distribution.", height=0.08)
+    return _finish(fig, out_stem, formats)
+
+
+def _short(cell) -> str:
+    """Cell tag without a leading 8-digit date ('20261026_7503_A' -> '7503_A'), for labels."""
+    s = str(cell)
+    return s[9:] if len(s) > 9 and s[:8].isdigit() and s[8] == "_" else s
+
+
+def period_values(apps: pd.DataFrame, measure: str, condition: str = "drug") -> pd.DataFrame:
+    """Cells x periods table of one 07 period feature (``measure``, e.g. 'vm_baseline_mV' or
+    'firing_rate_Hz'): reference (baseline; pre-tag if any application is layered), drug (named
+    ``condition``) and washout."""
+    layered = bool(apps["layered"].astype(bool).any()) if "layered" in apps and len(apps) else False
+    ref = "pre_tag" if layered else "baseline"
+    a = apps.set_index("cell_tag")
+    cols = {ref.replace("_", "-"): f"{ref}_{measure}", condition: f"drug_{measure}", "washout": f"washout_{measure}"}
+    return pd.DataFrame({k: pd.to_numeric(a[c], errors="coerce") if c in a else np.nan for k, c in cols.items()},
+                        index=a.index)                     # a measure missing everywhere stays NaN
+
+
+def connected_periods(ax, values: pd.DataFrame, labels: pd.DataFrame, ylabel: str, label_cells: bool = False):
+    """One line per cell across the periods (colour = firing class), mean +- SEM in black."""
+    x = np.arange(values.shape[1])
+    for c, r in values.iterrows():
+        y = r.to_numpy(dtype=float)
+        ax.plot(x, y, "o-", color=_colour(labels, c), ms=3, lw=0.8, alpha=0.75)
+        if label_cells and np.isfinite(y).any():
+            k = int(np.flatnonzero(np.isfinite(y))[-1])
+            ax.annotate(_short(c), (x[k], y[k]), xytext=(4, 0), textcoords="offset points", fontsize=5.5,
+                        va="center", color=_colour(labels, c))
+    mean, n = values.mean(), values.notna().sum()
+    if (n >= 2).any():                                    # a mean of one cell is not drawn
+        sem = values.std(ddof=1) / np.sqrt(n.where(n > 0))
+        ax.errorbar(x + 0.12, mean.where(n >= 2), yerr=sem, color="k", lw=1.6, marker="s", ms=4, capsize=3,
+                    zorder=4, label="mean ± SEM")
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{p}\n(n = {int(n[p])})" for p in values.columns], fontsize=7)
+    ax.set_xlim(-0.4, len(x) - 0.4 + (0.6 if label_cells else 0))
+    ax.set_ylabel(ylabel)
+
+
+def timecourse_example(apps: pd.DataFrame, want: str | None = "auto") -> str | None:
+    """Cell tag of the example trace: ``want``, or (auto) the cell whose drug ΔVm is closest to the median."""
+    if want not in (None, "auto"):
+        return want
+    d = pd.to_numeric(apps.get("delta_drug_vm_baseline_mV"), errors="coerce") if len(apps) else pd.Series(dtype=float)
+    if d is None or d.dropna().empty:
+        return apps["cell_tag"].iloc[0] if len(apps) else None
+    return apps.loc[(d - d.median()).abs().idxmin(), "cell_tag"]
+
+
+def fig_timecourse(condition: str, apps: pd.DataFrame, example_row: dict | None, labels: pd.DataFrame,
+                   out_stem: Path | None = None, formats=("png", "svg")):
+    """Clean drug timecourse: (A) the whole Vm trace of one example cell (min/max envelope), time
+    from the drug tag, the analysed baseline / drug / washout periods shaded; (B) Vm and (C) firing
+    rate per period, one line per cell, mean +- SEM. Descriptive (no statistics)."""
+    plt = _plt(out_stem is not None)
+    fig = plt.figure(figsize=(7.2, 4.6), constrained_layout=True)
+    gs = fig.add_gridspec(2, 2, height_ratios=[1, 1.15])
+    ax_e = fig.add_subplot(gs[0, :])
+    ax_v, ax_r = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
+    n_cells = apps["cell_tag"].nunique()
+    if example_row is not None:
+        a = apps[apps["recording_id"] == example_row["recording_id"]].iloc[0]
+        sc = example_row.get("voltage_scale")
+        t, v, _ = read_voltage(example_row["original_path"], example_row.get("voltage_source") or "ADC0",
+                               float(sc) if sc is not None and pd.notna(sc) else 1.0)
+        from .noise import correct as correct_noise
+        v, _ = correct_noise(t, v, example_row)
+        te, ve = envelope(t - a["drug_tag_s"], v, 6000)
+        ax_e.plot(te, ve, color="k", lw=0.35)
+        ylo, yhi = np.nanpercentile(v, 0.5), np.nanmax(v)
+        shade = {"baseline": ("0.6", "pre_tag" if bool(a.get("layered")) else "baseline"),
+                 condition: ("tab:red", "drug"), "washout": ("tab:blue", "washout")}
+        for name, (col, p) in shade.items():
+            s0, s1 = a.get(f"{p}_start_s", np.nan), a.get(f"{p}_end_s", np.nan)
+            if np.isfinite(s0) and np.isfinite(s1):
+                ax_e.axvspan(s0 - a["drug_tag_s"], s1 - a["drug_tag_s"], color=col, alpha=0.12, lw=0)
+                ax_e.text((s0 + s1) / 2 - a["drug_tag_s"], 1.0, name, transform=ax_e.get_xaxis_transform(),
+                          ha="center", va="bottom", fontsize=7, color=col)
+        wash = a.get("washout_tag_s", np.nan)
+        ax_e.axvline(0, color="tab:red", lw=0.8)
+        if np.isfinite(wash):
+            ax_e.axvline(wash - a["drug_tag_s"], color="tab:blue", lw=0.8)
+        ax_e.set_ylim(ylo - 3, yhi + 3)
+        ax_e.set_xlabel(f"Time from {condition} tag (s)")
+        ax_e.set_ylabel("Vm (mV)")
+        ax_e.set_title(f"Example: {example_row['cell_tag']} (ΔVm {a.get('delta_drug_vm_baseline_mV', np.nan):+.1f} mV)",
+                       fontsize=8, loc="left", pad=12)
+    else:
+        ax_e.axis("off")
+    connected_periods(ax_v, period_values(apps, "vm_baseline_mV", condition), labels, "Vm (mV)")
+    connected_periods(ax_r, period_values(apps, "firing_rate_Hz", condition), labels, "Firing rate (Hz)")
+    ax_v.legend(frameon=False, loc="best", fontsize=6)
+    ax_v.set_title(f"Vm per period (n = {n_cells} {SETTINGS['cell_type_label']} cells)", fontsize=8)
+    ax_r.set_title("Firing rate per period", fontsize=8)
+    _note(fig, "Lines: one cell each (blue silent, red tonic in its spontaneous recording, grey no spontaneous "
+               "recording); black: mean ± SEM. Vm with spikes removed (median). Shaded in the example: the analysed "
+               f"periods. Descriptive. {ljp_note()}", height=0.07)
+    return _finish(fig, out_stem, formats)
+
+
+def fig_class_effects(condition: str, apps: pd.DataFrame, labels: pd.DataFrame,
+                      out_stem: Path | None = None, formats=("png", "svg")):
+    """Drug effect split by the firing class of the cell's spontaneous (04) recording, every cell
+    labelled with its tag. Top: Vm per period, one panel per class. Bottom: ΔVm (drug period),
+    peak ΔVm and Δ firing rate by class. Descriptive: no statistical comparison between classes."""
+    plt = _plt(out_stem is not None)
+    a = apps.copy()
+    a["class"] = [labels.loc[c, "firing_class"] if c in labels.index
+                  and labels.loc[c, "firing_class"] in ("silent", "tonic") else "no spontaneous recording"
+                  for c in a["cell_tag"]]
+    classes = [c for c in ("silent", "tonic", "no spontaneous recording") if (a["class"] == c).any()]
+    fig = plt.figure(figsize=(7.2, 5.2), constrained_layout=True)
+    gs = fig.add_gridspec(2, 3, height_ratios=[1.1, 1])
+    vm = period_values(a, "vm_baseline_mV", condition)
+    ylim = (np.nanmin(vm.to_numpy()) - 2, np.nanmax(vm.to_numpy()) + 2) if vm.notna().any().any() else None
+    for k, cl in enumerate(classes[:3]):
+        ax = fig.add_subplot(gs[0, k])
+        cells = a.loc[a["class"] == cl, "cell_tag"]
+        connected_periods(ax, vm.loc[vm.index.isin(cells)], labels, "Vm (mV)" if k == 0 else "", label_cells=True)
+        if ylim:
+            ax.set_ylim(*ylim)
+        ax.set_title(f"{cl}{'' if cl.startswith('no ') else ' at rest'} (n = {len(cells)})", fontsize=8,
+                     color=CLASS_COLOURS.get(cl, "0.4"))
+    for k, (col, name) in enumerate([("delta_drug_vm_baseline_mV", "ΔVm, drug period (mV)"),
+                                     ("drug_peak_delta_vm_mV", "Peak ΔVm (mV)"),
+                                     ("delta_drug_firing_rate_Hz", "Δ firing rate (Hz)")]):
+        ax = fig.add_subplot(gs[1, k])
+        for i, cl in enumerate(classes):
+            g = a[a["class"] == cl].copy()
+            g["y"] = pd.to_numeric(g[col], errors="coerce") if col in g else np.nan
+            g = g[g["y"].notna()].sort_values("y")
+            # labels alternate right / left of the dots (sorted by value) so close values stay readable
+            for j, (_, r) in enumerate(g.iterrows()):
+                side = 1 if j % 2 == 0 else -1
+                ax.plot(i + 0.06 * side, r["y"], "o", ms=5, mfc=_colour(labels, r["cell_tag"]), mec="k", mew=0.4)
+                ax.annotate(_short(r["cell_tag"]), (i + 0.06 * side, r["y"]), xytext=(5 * side, 0),
+                            textcoords="offset points", fontsize=5.5, va="center",
+                            ha="left" if side > 0 else "right")
+            if len(g) > 1:
+                ax.plot([i - 0.2, i + 0.2], [g["y"].median()] * 2, color="k", lw=1.2)
+        ax.axhline(0, color="0.6", lw=0.5, ls="--")
+        ax.set_xticks(range(len(classes)))
+        ax.set_xticklabels([f"{c.replace('no spontaneous recording', 'no spont.')}\n(n = {int((a['class'] == c).sum())})"
+                            for c in classes], fontsize=7)
+        ax.set_xlim(-0.7, len(classes) - 0.3)
+        ax.set_title(name, fontsize=8)
+    drug_base = a["baseline_firing_class"].value_counts().to_dict() if "baseline_firing_class" in a else {}
+    fig.suptitle(f"{condition}: response by firing class at rest", fontsize=9)
+    _note(fig, "Class from the cell's separate spontaneous recording (04: silent = ≤ 10 spikes per 100 s). "
+               "In the 100 s before the drug, in the drug recording itself: "
+               + ", ".join(f"{v} {k}" for k, v in drug_base.items()) + ". Line in the bottom panels: median. "
+               f"Descriptive only: no statistical comparison between classes (few cells). {ljp_note()}", height=0.07)
     return _finish(fig, out_stem, formats)
 
 

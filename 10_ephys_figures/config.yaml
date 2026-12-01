@@ -5,7 +5,7 @@ inputs:
   selection: 08_ephys_cell-summary/output/selection.csv
   analysis_ready: 02_ephys_anomaly-fix/output/analysis_ready.csv      # ABF paths for the example traces
   step_sweeps: 05_ephys_steps/output/step_sweeps.csv
-  ap_waveforms: 06_ephys_ramp/output/ap_waveforms.csv
+  ap_waveforms: 04_ephys_baseline/output/ap_waveforms.csv           # mean spontaneous AP per recording (fig4)
   timecourse_summary: 07_ephys_timecourse/output/timecourse_summary.csv
   timecourse_bins: 07_ephys_timecourse/output/timecourse_bins.csv
 figure_formats: [png, svg]       # SVG text stays editable (Illustrator / Inkscape)
@@ -40,7 +40,18 @@ properties:
   - {column: ramp_n_rebound_spikes_short, label: "Rebound spikes, ramp", unit: count}
   - {column: ramp_hysteresis_pA, label: "Ramp hysteresis (pA)", unit: pA}
 
-# fig4 and the summary table: AP at ramp rheobase (06, mean over the quiet ramp sweeps)
+# fig4: average spontaneous AP and phase plane from the 04 baseline recording (valid, isolated
+# spikes), only cells with at least ap_min_spikes such spikes (tonic cells); strips of the 04 AP
+# medians of the same spikes. Also in the summary table.
+ap_min_spikes: 10
+baseline_ap_properties:
+  - {column: base_ap_threshold_mV, label: "Threshold, spont. (mV)", unit: mV}
+  - {column: base_ap_amplitude_mV, label: "Amplitude, spont. (mV)", unit: mV}
+  - {column: base_ap_half_width_ms, label: "Half-width, spont. (ms)", unit: ms}
+  - {column: base_ap_upstroke_mV_ms, label: "Upstroke, spont. (mV/ms)", unit: mV/ms}
+  - {column: base_ap_ahp_mV, label: "AHP, spont. (mV)", unit: mV}
+
+# Summary table: AP at ramp rheobase (06, mean over the quiet ramp sweeps; all cells, also silent ones)
 ap_properties:
   - {column: ramp_ap_threshold_mV, label: "Threshold (mV)", unit: mV}
   - {column: ramp_ap_amplitude_mV, label: "Amplitude (mV)", unit: mV}
@@ -51,6 +62,8 @@ ap_properties:
 
 # fig6: drug period shading (s after the tag; as 07: 60 s after the tag, 200 s long)
 drug_window_s: [60, 260]
+# fig8 (clean timecourse): example trace, a cell tag or auto (the cell whose ΔVm is closest to the median)
+timecourse_example: auto
 
 # PROVISIONAL paired drug statistics (src/ephys_analysis/drug_stats.py). Set before looking at the
 # results; review before reporting (README: "Drug statistics: what and why").

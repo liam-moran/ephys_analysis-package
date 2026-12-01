@@ -29,7 +29,7 @@ import pandas as pd
 
 from .abf import open_abf, standard_scale
 from .noise import correct as correct_noise
-from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_spikes, isi_stats, spike_mask
+from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_spikes, isi_stats, spike_mask, spike_waveforms
 from .utils import envelope
 
 AP_FEATURES = ["threshold_mV", "peak_mV", "amplitude_mV", "half_width_ms", "upstroke_mV_ms",
@@ -45,6 +45,8 @@ class BaselineSettings:
     exclude_before_ms: float = 5.0
     exclude_after_ms: float = 50.0
     isolated_min_isi_s: float = 0.5
+    ap_pre_ms: float = 5.0               # mean AP waveform: from 5 ms before threshold ...
+    ap_post_ms: float = 15.0             # ... to 15 ms after (ap_waveforms.csv)
 
     @classmethod
     def from_config(cls, settings: dict | None) -> "BaselineSettings":
@@ -93,6 +95,33 @@ def classify_firing(n_spikes: int, s: BaselineSettings) -> str:
 
 
 # --------------------------------------------------------------------------- features
+def waveform_spikes(spikes: pd.DataFrame, s: BaselineSettings) -> pd.DataFrame:
+    """The spikes used for the AP waveform: valid and isolated (previous ISI >= ``isolated_min_isi_s``;
+    the first spike counts as isolated)."""
+    if not len(spikes):
+        return spikes
+    isi = spikes["isi_before_s"].astype(float).fillna(np.inf)
+    return spikes[spikes["valid"].astype(bool) & (isi >= s.isolated_min_isi_s)]
+
+
+def mean_waveform(t: np.ndarray, v: np.ndarray, spikes: pd.DataFrame, s: BaselineSettings) -> pd.DataFrame:
+    """Mean AP of one recording: the waveforms of the ``waveform_spikes`` (``spikes.spike_waveforms``,
+    aligned at threshold, ``ap_pre_ms`` to ``ap_post_ms``) averaged sample by sample.
+
+    Returns columns t_ms (from threshold), v_mV (mean), dvdt_mV_ms (mean dV/dt, mV/ms), n_spikes.
+    Empty when no spike qualifies (e.g. a silent cell)."""
+    use = waveform_spikes(spikes, s)
+    cols = ["t_ms", "v_mV", "dvdt_mV_ms", "n_spikes"]
+    if not len(use):
+        return pd.DataFrame(columns=cols)
+    w = spike_waveforms(t, v, use["threshold_t_s"].to_numpy(), s.ap_pre_ms, s.ap_post_ms)
+    if w.empty:
+        return pd.DataFrame(columns=cols)
+    m = w.groupby("t_ms", as_index=False)[["v_mV", "dvdt_mV_ms"]].mean()
+    m["n_spikes"] = int(w["spike"].nunique())
+    return m[cols]
+
+
 def baseline_features(t: np.ndarray, v: np.ndarray, spikes: pd.DataFrame, s: BaselineSettings) -> dict:
     """Features of one analysis window (t, v already cut to the window)."""
     duration = float(t[-1] - t[0] + (t[1] - t[0]))
@@ -108,12 +137,7 @@ def baseline_features(t: np.ndarray, v: np.ndarray, spikes: pd.DataFrame, s: Bas
            "vm_sd_mV": float(np.std(vm, ddof=1)) if vm.size > 1 else np.nan,
            "fraction_time_excluded": float(1 - keep.mean())}
     out.update(isi_stats(times, s.min_intervals_for_cv))
-    # AP waveform: valid, isolated spikes
-    if n:
-        isi = spikes["isi_before_s"].fillna(np.inf)
-        use = spikes[spikes["valid"] & (isi >= s.isolated_min_isi_s)]
-    else:
-        use = spikes
+    use = waveform_spikes(spikes, s)
     out["n_spikes_waveform"] = len(use)
     for f in AP_FEATURES:
         out[f"ap_{f}"] = float(use[f].median()) if len(use) else np.nan
@@ -224,6 +248,31 @@ def feature_table(selection: pd.DataFrame, spikes: pd.DataFrame, bs: BaselineSet
 
 
 # --------------------------------------------------------------------------- figure
+# --------------------------------------------------------------------------- step 3: AP waveforms
+def waveform_table(selection: pd.DataFrame, spikes: pd.DataFrame, bs: BaselineSettings, log=print) -> pd.DataFrame:
+    """Step 3: the mean AP waveform of every recording with spikes (``mean_waveform``), from the
+    SAME spike table as steps 1 and 2. Long table: recording_id, cell_tag, t_ms, v_mV, dvdt_mV_ms,
+    n_spikes (ap_waveforms.csv; average AP and phase plane in 10)."""
+    rows = []
+    for _, r in selection.iterrows():
+        s = spikes_of(spikes, r["recording_id"])
+        if not len(waveform_spikes(s, bs)):
+            continue
+        try:
+            rec = load_window(r, bs)
+        except Exception as exc:
+            log(f"ERROR {r['abf_filename']}: {exc!r}")
+            continue
+        m = mean_waveform(rec["t"][rec["window"]], rec["v"][rec["window"]], s, bs)
+        if len(m):
+            m.insert(0, "cell_tag", r.get("cell_tag"))
+            m.insert(0, "recording_id", r["recording_id"])
+            rows.append(m)
+            log(f"{r['abf_filename']}: mean AP of {int(m['n_spikes'].iloc[0])} spikes")
+    return (pd.concat(rows, ignore_index=True) if rows else
+            pd.DataFrame(columns=["recording_id", "cell_tag", "t_ms", "v_mV", "dvdt_mV_ms", "n_spikes"]))
+
+
 def save_figure(fig, out_stem: Path, formats=("png", "svg"), dpi: int = 200) -> list[Path]:
     """Save ``fig`` once per format and close it."""
     import matplotlib.pyplot as plt

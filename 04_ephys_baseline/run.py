@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ephys_analysis.baseline import BaselineSettings, detect_all, feature_table
+from ephys_analysis.baseline import BaselineSettings, detect_all, feature_table, waveform_table
 from ephys_analysis.spikes import SpikeSettings
 from ephys_analysis.utils import OutputExistsError, RunLog, check_writable, load_config, repo_path, stamp, write_csv
 
@@ -38,7 +38,7 @@ def main(argv=None) -> int:
         print(f"Missing {table_path}. Run 01 and 02 first.")
         return 1
     out = PROJECT_DIR / "output"
-    targets = [out / "spikes.csv", out / "detection.csv", out / "baseline_features.csv"]
+    targets = [out / "spikes.csv", out / "detection.csv", out / "baseline_features.csv", out / "ap_waveforms.csv"]
     try:
         check_writable(targets, args.overwrite)
     except OutputExistsError as exc:
@@ -59,6 +59,8 @@ def main(argv=None) -> int:
     log("step 2: baseline features")
     features = feature_table(selection, spikes, bs, log)
     write_csv(stamp(features, log.run_id), targets[2])
+    log("step 3: mean AP waveform per recording (valid, isolated spikes)")
+    write_csv(stamp(waveform_table(selection, spikes, bs, log), log.run_id), targets[3])
     log("written: " + ", ".join(str(t) for t in targets))
     log.finish(targets)
     return 0
