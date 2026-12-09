@@ -12,9 +12,15 @@ decision_sheet: 02_ephys_anomaly-fix/decisions.xlsx
 # get these initials and the run date. Anything you typed yourself is kept.
 decided_by: ""
 
+# One PNG per analysis-ready recording in output/review_traces/: the trace as recorded (top) and as
+# 03-07 will read it after the decisions (bottom: clip, rescaling, noise correction; relabel and
+# bias current in the title). all | changed (only recordings whose trace is changed) | none
+review_figures: all
+
 # --------------------------------------------------------------------------- automatic resolution
-# Only these two known acquisition problems are resolved automatically. Every
-# resolution is logged in output/issues_report.*; everything else needs a decision.
+# Only these two known acquisition problems are resolved automatically, plus the recordings rated
+# Remove in the recording book (book_quality_remove -> exclude; no rows on the decision sheet).
+# Every resolution is logged in output/issues_report.*; everything else needs a decision.
 auto_resolve:
   duplicated_voltage_no_current:
     # Protocols without current manipulation (0 pA): the current is not needed.
@@ -41,6 +47,12 @@ auto_resolve:
 #   command_as_current     use the command waveform as the injected current
 #   remove_mains [n]       subtract fitted mains sinusoids (50 Hz + n harmonics; empty = default) in 04-07
 #   notch <Hz; Hz>         narrow zero-phase notch at these frequencies (e.g. a stable pump frequency) in 04-07
+#   keep_sweeps <1-2; 4>   use only these sweeps (counted from 1) of an episodic recording, in 03-07
+#   keep_until_s <s>       use only the first <s> seconds of a single-sweep recording, in 04-07
+#
+# Rows you add yourself: flag 'manual', abf_filename (recording_id may stay empty: it is filled in
+# from the file name), decision, value and note. Use them e.g. to clip a recording in which the
+# cell was lost but no flag was raised. Their other cells are filled in on the next run.
 families: [spontaneous, current_steps, ramp, modulation_timecourse, membrane_test, epsc]
 
 # Per flag: suggested action and the actions allowed for it. Flags not listed: accept / exclude.
@@ -62,6 +74,12 @@ actions:
   high_rms_noise:             {suggest: accept, allowed: [accept, exclude]}
   transient_artefacts:        {suggest: accept, allowed: [accept, exclude]}
   noise_check_failed:         {suggest: accept, allowed: [accept, exclude]}
+  # cell lost part-way (01: recording-book comment and/or the voltage). The suggested clip comes from 01.
+  possible_cell_loss:         {suggest: keep_until_s, allowed: [keep_until_s, keep_sweeps, accept, exclude]}
+  manual:                     {suggest: keep_until_s, allowed: [keep_until_s, keep_sweeps, exclude]}
+  # rated Unsure in the recording book: one extra row per recording, on top of its other problems.
+  # No suggestion: look at the recording (and its review figure) and decide.
+  book_quality_unsure:        {suggest: "", allowed: [accept, exclude, keep_until_s, keep_sweeps]}
 
 # Settings of the noise corrections (copied into analysis_ready.csv, so every analysis applies the same)
 noise_corrections:

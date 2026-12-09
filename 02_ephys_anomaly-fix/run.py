@@ -31,11 +31,12 @@ def main(argv=None) -> int:
     auto = af.auto_resolve(recordings, flags, cfg)
     log(f"auto-resolved: {len(auto)} issues")
     sheet, n_new = af.update_decision_sheet(af.pending_flags(flags, auto), recordings, cfg, log)
-    sheet = af.validate_decisions(sheet, cfg)
+    sheet = af.validate_decisions(sheet, cfg, recordings)
     log(f"decision sheet: {n_new} new rows; {(sheet['decision_status'] == '').sum()} undecided; "
         f"{sheet['decision_status'].str.startswith('invalid').sum()} invalid")
     status, issues = af.resolve(recordings, flags, auto, sheet, cfg.get("noise_corrections"))
     manifest = af.organise(recordings, status, meta_cfg, out, log)
+    af.review_figures(recordings, status, out, cfg.get("review_figures", "all"), log)
     paths = af.write_outputs(recordings, status, issues, manifest, out, log.run_id)
 
     log("Recordings: " + ", ".join(f"{k}={v}" for k, v in status["state"].value_counts().items()))

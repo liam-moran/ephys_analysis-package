@@ -14,7 +14,7 @@ This step analyses the **ramp recordings** (A4 / M4). It measures:
 **Run step by step:** open `ramp.ipynb`.
 **Run all at once:** `python 06_ephys_ramp/run.py` (add `--overwrite`; `--no-figures` skips the figures).
 
-**Input:** `02_ephys_anomaly-fix/output/analysis_ready.csv`, recordings with `family = ramp`.
+**Input:** `02_ephys_anomaly-fix/output/analysis_ready.csv`, recordings with `family = ramp`. A **clip** decided in 02 (`keep_sweeps` / `keep_until_s`, e.g. after the cell was lost) is applied: only the kept sweeps are read, and the recording is flagged `sweeps_kept=…`. Per-recording values are then over the kept sweeps.
 - **Injected current:** the **command** waveform (`command_as_current`), plus any bias current decided in 02.
 
 ## Protocol as recorded (example data)

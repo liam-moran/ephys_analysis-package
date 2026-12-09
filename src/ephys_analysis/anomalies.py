@@ -24,7 +24,7 @@ import re
 import numpy as np
 import pandas as pd
 
-from .abf import open_abf, standard_scale, unit_kind
+from .abf import first_adc_of_kind, open_abf, standard_scale, unit_kind
 
 FLAG_COLUMNS = ["recording_id", "abf_filename", "flag", "severity", "detail", "value"]
 
@@ -78,15 +78,136 @@ def signal_flags(signals: list[np.ndarray], kinds: list[str], names: list[str], 
     return out
 
 
-def channel_signal_checks(abf_path, cfg: dict, max_samples: int = 2_000_000) -> list[tuple]:
-    """Load the first sweep of every ADC (up to ``max_samples``) and run ``signal_flags``."""
+def channel_signal_checks(abf_path, cfg: dict, max_samples: int = 2_000_000, clamp_mode: str = "",
+                          family: str = "", loss_comment: str = "") -> list[tuple]:
+    """Load the first sweep of every ADC (up to ``max_samples``) and run ``signal_flags``.
+    In current clamp, also look for a lost cell in the voltage (``cell_loss_signal``); a lost
+    cell (voltage and/or ``loss_comment`` from the recording book) gives ``possible_cell_loss``."""
     abf = open_abf(abf_path)
     signals = []
     for ch in range(abf.channelCount):
         abf.setSweep(0, channel=ch)
         scale, _ = standard_scale(abf.adcUnits[ch])
         signals.append(np.asarray(abf.sweepY[:max_samples], dtype=float) * scale)
-    return signal_flags(signals, [unit_kind(u) for u in abf.adcUnits], list(abf.adcNames), cfg)
+    out = signal_flags(signals, [unit_kind(u) for u in abf.adcUnits], list(abf.adcNames), cfg)
+    del signals
+    loss = cell_loss_signal(abf, family, cfg) if clamp_mode == "current_clamp" else None
+    flag = cell_loss_flag(loss, loss_comment, abf.sweepCount)
+    return out + ([flag] if flag else [])
+
+
+# --------------------------------------------------------------------------- lost cell
+CELL_LOSS_DEFAULTS = {"window_s": 1.0, "near_zero_mV": -10.0, "depolarisation_mV": 10.0, "reference_s": 20.0,
+                      "min_lost_s": 5.0, "margin_s": 5.0, "spike_drop_mV": 10.0,
+                      "depolarisation_families": ["spontaneous", "current_steps", "ramp"]}
+
+
+def window_medians(abf, adc: int, window_s: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Median and maximum of the voltage (mV) in consecutive ``window_s`` windows of every sweep,
+    joined end to end. Returns (median_mV, max_mV, sweep index, time of the window start in s
+    from the start of the joined recording). Medians ignore spikes; maxima are the spike peaks.
+    float32 keeps memory low."""
+    scale, _ = standard_scale(abf.adcUnits[adc])
+    fs = float(abf.dataRate)
+    w = max(1, int(round(window_s * fs)))
+    meds, peaks, sweeps, times, offset = [], [], [], [], 0.0
+    for s in range(abf.sweepCount):
+        abf.setSweep(s, channel=adc)
+        y = np.asarray(abf.sweepY, dtype=np.float32)
+        n = y.size // w
+        m = np.median(y[:n * w].reshape(n, w), axis=1) * scale if n else np.array([np.median(y) * scale])
+        p = y[:n * w].reshape(n, w).max(axis=1) * scale if n else np.array([y.max() * scale])
+        meds.append(m.astype(float))
+        peaks.append(p.astype(float))
+        sweeps.append(np.full(m.size, s))
+        times.append(offset + np.arange(m.size) * w / fs)
+        offset += y.size / fs
+    return np.concatenate(meds), np.concatenate(peaks), np.concatenate(sweeps), np.concatenate(times)
+
+
+def lost_from(med: np.ndarray, window_s: float, near_zero_mV: float, depolarisation_mV: float | None,
+              reference_s: float, min_lost_s: float, peaks: np.ndarray | None = None,
+              spike_drop_mV: float = 10.0) -> tuple[int | None, str, float, float]:
+    """First window from which the cell stays lost until the end of the recording.
+
+    * ``near_zero``: every window median from here to the end is above ``near_zero_mV`` (the
+      electrode reads the bath or the seal is gone).
+    * ``depolarised`` (only when ``depolarisation_mV`` is given): every window median from here to
+      the end is at least ``depolarisation_mV`` above the median of the ``reference_s`` before it,
+      AND (with ``peaks``, the window maxima) the spikes after it are no longer full-size: their
+      highest peak (from 2 s after the onset) is ``spike_drop_mV`` below the highest peak before,
+      or below 0 mV. A cell that
+      depolarises and keeps firing full action potentials (e.g. a holding current switched off)
+      is not flagged.
+    Both need at least ``min_lost_s`` until the end. A response that recovers is never flagged.
+    Returns (window index or None, kind, median before, median after).
+    """
+    n = med.size
+    need = int(np.ceil(min_lost_s / window_s))
+    if n < need + 1:
+        return None, "", np.nan, np.nan
+    suffix_min = np.minimum.accumulate(med[::-1])[::-1]
+    if suffix_min[0] > near_zero_mV:                  # near 0 mV from the start: no cell recorded
+        return 0, "near_zero", np.nan, float(np.median(med))
+    ref_n = max(1, int(round(reference_s / window_s)))
+    for i in range(1, n - need + 1):
+        before = float(np.median(med[max(0, i - ref_n):i]))
+        if suffix_min[i] > near_zero_mV and before <= near_zero_mV:
+            return i, "near_zero", before, float(np.median(med[i:]))
+        if depolarisation_mV is not None and suffix_min[i] - before >= depolarisation_mV:
+            if peaks is not None:
+                skip = min(n - 1, i + max(1, int(round(2.0 / window_s))))   # the jump itself may hold a last spike
+                peak_before, peak_after = float(peaks[:i].max()), float(peaks[skip:].max())
+                if peak_after >= 0 and peak_after > peak_before - spike_drop_mV:
+                    continue                          # still full-size spikes: not a lost cell
+            return i, "depolarised", before, float(np.median(med[i:]))
+    return None, "", np.nan, np.nan
+
+
+def cell_loss_signal(abf, family: str, cfg: dict) -> dict | None:
+    """Look for a lost cell in a current-clamp recording (``lost_from`` on 1 s window medians of
+    the voltage). Returns None, or a dict with the onset (s, sweep), the kind, the median voltage
+    before and after, and the suggested clip: ``keep_s`` (single sweep: onset - margin, whole
+    seconds) or ``keep_n`` (episodic: the sweeps before the one in which the cell was lost)."""
+    c = {**CELL_LOSS_DEFAULTS, **(cfg.get("anomalies", {}).get("cell_loss") or {})}
+    adc = first_adc_of_kind(abf, "voltage")
+    if adc is None:
+        return None
+    med, peak, sweep, start = window_medians(abf, adc, c["window_s"])
+    depol = c["depolarisation_mV"] if family in c["depolarisation_families"] else None
+    i, kind, before, after = lost_from(med, c["window_s"], c["near_zero_mV"], depol, c["reference_s"], c["min_lost_s"],
+                                       peak, c["spike_drop_mV"])
+    if i is None:
+        return None
+    onset = float(start[i])
+    out = {"onset_s": onset, "sweep": int(sweep[i]) + 1, "kind": kind, "before_mV": before, "after_mV": after}
+    if abf.sweepCount > 1:
+        out["keep_n"] = int(sweep[i])                 # sweeps 1..keep_n are complete before the loss
+    else:
+        out["keep_s"] = float(max(0.0, np.floor(onset - c["margin_s"])))
+    return out
+
+
+def cell_loss_flag(loss: dict | None, comment: str, sweep_count: int) -> tuple | None:
+    """The ``possible_cell_loss`` flag (review) from the voltage evidence and/or a recording-book
+    comment. Its value is the suggested clip: seconds to keep (single sweep) or the number of
+    sweeps to keep (episodic); 0 = lost from the start; NaN = comment only (no suggestion)."""
+    if loss is None and not comment:
+        return None
+    parts, value = [], np.nan
+    if loss is not None:
+        what = ("stays near 0 mV" if loss["kind"] == "near_zero"
+                else "stays depolarised and the spikes shrink or stop")
+        where = f"{loss['onset_s']:.0f} s" + (f" (sweep {loss['sweep']})" if sweep_count > 1 else "")
+        if loss["onset_s"] == 0 and loss["kind"] == "near_zero":
+            parts.append(f"voltage: near 0 mV for the whole recording (median {loss['after_mV']:.0f} mV)")
+        else:
+            parts.append(f"voltage: from {where} the membrane potential {what} to the end "
+                         f"(median {loss['before_mV']:.0f} mV before, {loss['after_mV']:.0f} mV after)")
+        value = float(loss.get("keep_n", loss.get("keep_s", np.nan)))
+    if comment:
+        parts.append(f"comment: {comment}")
+    return ("possible_cell_loss", "review", "; ".join(parts), value)
 
 
 # --------------------------------------------------------------------------- header checks
@@ -205,6 +326,44 @@ def book_flags(rec: dict, clamp_mode: str, cfg: dict) -> list[tuple]:
     return out
 
 
+def loss_comment(rec: dict, cfg: dict) -> str:
+    """The recording-book comment that says the cell was lost or died (keywords in
+    ``expected.cell_loss_comment.keywords``), as "<column>: '<text>'", or ''."""
+    e = cfg["expected"]
+    words = (e.get("cell_loss_comment") or {}).get("keywords") or []
+    if not words:
+        return ""
+    pattern = re.compile(r"\b(" + "|".join(words) + r")\b", flags=re.IGNORECASE)
+    for col in e["book_comment_columns"]:
+        text = rec.get(col)
+        if isinstance(text, str) and pattern.search(text):
+            return f"{col}: '{text.strip()}'"
+    return ""
+
+
+def book_quality(rec: dict, cfg: dict) -> str:
+    """The recording-book quality rating of a recording: 'remove', 'unsure', 'good' or '' (not
+    rated, unknown value, or no quality column). Column: ``recording_book.columns.quality``;
+    values: ``recording_book.quality_values`` (case and surrounding spaces ignored)."""
+    b = cfg.get("recording_book") or {}
+    col = (b.get("columns") or {}).get("quality")
+    value = _text(rec.get(col)).lower() if col else ""
+    for rating, words in (b.get("quality_values") or {}).items():
+        if value and value in [str(w).strip().lower() for w in words]:
+            return str(rating)
+    return ""
+
+
+def quality_detail(rec: dict, cfg: dict) -> str:
+    """'<quality column> = <value>' plus the recording-book comments, for the quality flags."""
+    col = cfg["recording_book"]["columns"]["quality"]
+    parts = [f"{col} = {_text(rec.get(col))}"]
+    for c in cfg["expected"].get("book_comment_columns", []):
+        if _text(rec.get(c)):
+            parts.append(f"{c}: '{_text(rec.get(c))}'")
+    return "; ".join(parts)
+
+
 # --------------------------------------------------------------------------- full flag table
 def _text(value) -> str:
     """Non-empty text, or '' for None / NaN / blank."""
@@ -221,6 +380,13 @@ def build_flags(recordings: pd.DataFrame, classification: pd.DataFrame, book_iss
         if rec.get("read_status") != "ok":
             _flag(rows, rec, "unreadable_file", "needs_fix", str(rec.get("read_error")))
             continue
+        quality = book_quality(rec, cfg) if rec.get("match_status") == "matched" else ""
+        if quality == "remove":         # rated Remove in the book: catalogued only, nothing else is done
+            _flag(rows, rec, "book_quality_remove", "review",
+                  quality_detail(rec, cfg) + " (excluded automatically in 02; the file is kept, not analysed)")
+            continue
+        if quality == "unsure":
+            _flag(rows, rec, "book_quality_unsure", "review", quality_detail(rec, cfg))
         if "unknown" in str(rec.get("adc_kinds", "")).split(" | "):
             _flag(rows, rec, "unknown_channel_units", "review", str(rec.get("adc_units")))
         sr = float(rec.get("sample_rate_Hz") or 0)
@@ -244,10 +410,14 @@ def build_flags(recordings: pd.DataFrame, classification: pd.DataFrame, book_iss
             _flag(rows, rec, "protocol_note", "info", str(c["review_reason"]))
         dacs = [int(d) for d in str(c["command_dac"]).split(",") if str(d).strip().isdigit()]
         checks = header_flags(rec, c["clamp_mode"], c["abf_family"], dacs, cfg) + book_flags(rec, c["clamp_mode"], cfg)
+        comment = loss_comment(rec, cfg)
         try:
-            checks += channel_signal_checks(rec["original_path"], cfg)
+            checks += channel_signal_checks(rec["original_path"], cfg, clamp_mode=c["clamp_mode"],
+                                            family=c["abf_family"], loss_comment=comment)
         except Exception as exc:
             checks.append(("signal_check_failed", "review", repr(exc), np.nan))
+            if comment:
+                checks.append(cell_loss_flag(None, comment, int(rec.get("sweep_count") or 1)))
         for flag, sev, detail, value in checks:
             _flag(rows, rec, flag, sev, detail, value)
 

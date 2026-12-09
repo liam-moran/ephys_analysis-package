@@ -84,6 +84,7 @@ Caveats:
 - In a firing cell this is not a true resting potential, so it is called `vm_baseline_mV`.
 - The liquid junction potential (+15.9 mV, K-gluconate, 35 °C) was not compensated and is **not** corrected: the true Vm is ≈ 15.9 mV more negative.
 - A recording with an amplifier bias current (`bias_current_pA` from 02) is flagged `bias_current`.
+- A **clip** decided in 02 (`keep_sweeps` / `keep_until_s`, e.g. after the cell was lost) is applied: only the kept sweeps or seconds are read, and the recording is flagged `sweeps_kept=…` / `clipped_at=…s`. The analysis window (the last `window_s`) is then the last part *before* the clip.
 
 ### AP waveform
 

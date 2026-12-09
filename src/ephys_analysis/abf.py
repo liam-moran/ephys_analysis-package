@@ -193,3 +193,86 @@ def read_sweeps(abf, adc: int, dac: int) -> list[SweepData]:
                              signal=np.asarray(abf.sweepY, dtype=float) * s_scale,
                              signal_unit=s_unit, command=command, command_unit=c_unit))
     return out
+
+
+# ===================================================================== clipping (decided in 02)
+# A recording in which the cell was lost part-way can be clipped by a decision in 02:
+#   keep_sweeps   which sweeps to keep, 1-based, e.g. "1-2" or "1; 3" (episodic recordings)
+#   keep_until_s  keep only the first keep_until_s seconds (continuous, single-sweep recordings)
+# analysis_ready.csv carries them as ``keep_sweeps`` ("1;2", normalised) and ``keep_until_s``.
+# The ABF is never changed: the protocol analyses read only the kept part.
+
+
+def parse_sweep_list(text) -> list[int]:
+    """1-based sweep numbers from text such as ``"1-2"``, ``"1; 3"``, ``"1-2; 5"`` or ``"2"``.
+
+    Parts are separated by ``;`` (or ``|``); a part is a number or a range ``a-b``. Returns the
+    sorted, unique numbers. Raises ValueError for anything else (empty text, 0, reversed range).
+    """
+    parts = [p.strip() for p in str(text).replace("|", ";").split(";") if p.strip()]
+    if not parts:
+        raise ValueError("no sweep numbers")
+    out: set[int] = set()
+    for p in parts:
+        if "-" in p:
+            a, b = (x.strip() for x in p.split("-", 1))
+            if not (a.isdigit() and b.isdigit()) or int(a) < 1 or int(b) < int(a):
+                raise ValueError(f"'{p}' is not a sweep range like 1-2")
+            out.update(range(int(a), int(b) + 1))
+        elif p.isdigit() and int(p) >= 1:
+            out.add(int(p))
+        else:
+            raise ValueError(f"'{p}' is not a sweep number (sweeps are counted from 1)")
+    return sorted(out)
+
+
+def format_sweep_list(sweeps: list[int]) -> str:
+    """Normalised text for 1-based sweep numbers, e.g. [1, 2, 3, 5] -> "1-3;5"."""
+    s = sorted(set(int(x) for x in sweeps))
+    parts, i = [], 0
+    while i < len(s):
+        j = i
+        while j + 1 < len(s) and s[j + 1] == s[j] + 1:
+            j += 1
+        parts.append(str(s[i]) if i == j else f"{s[i]}-{s[j]}")
+        i = j + 1
+    return ";".join(parts)
+
+
+def _present(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, float) and np.isnan(value):
+        return False
+    return str(value).strip() not in ("", "nan", "None", "<NA>")
+
+
+def clip_of(row) -> tuple[list[int] | None, float | None]:
+    """(0-based sweep indices to keep or None, keep_until_s or None) from a row of
+    analysis_ready.csv. None means no clip of that kind."""
+    row = dict(row)
+    ks, ku = row.get("keep_sweeps"), row.get("keep_until_s")
+    sweeps = [n - 1 for n in parse_sweep_list(ks)] if _present(ks) else None
+    until = float(str(ku).replace(",", ".")) if _present(ku) else None
+    return sweeps, until
+
+
+def clip_flags(row) -> list[str]:
+    """Flags that the analyses add to a clipped recording, e.g. ``sweeps_kept=1-2`` or
+    ``clipped_at=400s``."""
+    sweeps, until = clip_of(row)
+    out = []
+    if sweeps is not None:
+        out.append(f"sweeps_kept={format_sweep_list([s + 1 for s in sweeps])}")
+    if until is not None:
+        out.append(f"clipped_at={until:g}s")
+    return out
+
+
+def kept_sweeps(sweep_count: int, row) -> list[int]:
+    """0-based sweep indices an analysis should read: all, or those in ``keep_sweeps``
+    (numbers beyond ``sweep_count`` are ignored; 02 refuses them when it knows the count)."""
+    sweeps, _ = clip_of(row)
+    if sweeps is None:
+        return list(range(sweep_count))
+    return [s for s in sweeps if 0 <= s < sweep_count]

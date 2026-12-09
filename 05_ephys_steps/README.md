@@ -16,6 +16,7 @@ This step analyses the **current-step recordings** (A3 / M3). From each recordin
 Input is `02_ephys_anomaly-fix/output/analysis_ready.csv`, with `family = current_steps`.
 - **Step current.** The current was not recorded (correction `command_as_current`), so the injected current is the **command** waveform of the DAC named in `current_source`.
 - **Bias current.** A bias decided in 02 (`bias_current_pA`) is added to give `I_total_pA`. Rin and F–I use the step amplitude, so the bias cancels.
+- **Clip.** A **clip** decided in 02 (`keep_sweeps` / `keep_until_s`, e.g. after the cell was lost) is applied: only the kept sweeps are read, and the recording is flagged `sweeps_kept=…`. Measures that need the removed steps (e.g. firing when only hyperpolarising steps are kept) are left empty with their usual flag.
 
 ## Protocol as recorded (example data)
 

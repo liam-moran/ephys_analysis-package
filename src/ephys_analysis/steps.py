@@ -44,7 +44,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .abf import open_abf, read_sweeps
+from .abf import clip_flags, kept_sweeps, open_abf, read_sweeps
 from .baseline import AP_FEATURES, save_figure
 from .membrane_test import command_edges
 from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_attenuated, detect_spikes, isi_stats, spike_mask
@@ -191,6 +191,10 @@ def load_steps(row: pd.Series | dict, s: StepSettings) -> dict:
     else:  # measured current: the command DAC still defines the step window
         dac = 1 if 1 < len(abf.dacUnits) else 0
     sweeps = read_sweeps(abf, adc, dac)
+    keep = kept_sweeps(len(sweeps), row)           # all, unless 02 recorded keep_sweeps
+    sweeps = [sweeps[i] for i in keep]
+    if not sweeps:
+        raise ValueError("no sweeps left after keep_sweeps")
     scale = row.get("voltage_scale")
     scale = float(scale) if scale is not None and pd.notna(scale) else 1.0
     win = step_window([sw.command for sw in sweeps], s.command_tol_pA)
@@ -201,7 +205,7 @@ def load_steps(row: pd.Series | dict, s: StepSettings) -> dict:
     bias = float(bias) if bias is not None and pd.notna(bias) else 0.0
     i_steps = [float(np.median(sw.command[on:off]) - np.median(sw.command[max(0, on - int(0.1 / (sw.time_s[1] - sw.time_s[0]))):on]))
                for sw in sweeps]
-    flags = []
+    flags = clip_flags(row)
     if bias:
         flags.append("bias_current")
     if src.startswith("command_DAC"):

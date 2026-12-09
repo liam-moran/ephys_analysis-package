@@ -5,6 +5,8 @@ Inputs are the outputs of 01_ephys_meta-org (recordings.csv, flags.csv).
 * Known acquisition problems are resolved automatically and logged:
   ``duplicated_voltage_no_current`` and ``possible_gain_error``.
 * Every other review / needs_fix flag needs a decision in ``decisions.xlsx``.
+* Rows you add yourself with flag ``manual`` (e.g. to clip a recording in which the cell was
+  lost) are decided like any other row.
 * A recording is **ready** when all its flags are resolved, **excluded** when any
   decision is ``exclude``, otherwise **pending**. Only ready recordings are copied
   into ``output/protocol_sorted/``. Originals are never changed; corrections are
@@ -20,6 +22,7 @@ import shutil
 import numpy as np
 import pandas as pd
 
+from .abf import format_sweep_list, parse_sweep_list
 from .classification import copy_sorted
 from .utils import clear_output, load_config, repo_path
 
@@ -28,7 +31,8 @@ ACTIONABLE = ("review", "needs_fix")
 SHEET_COLUMNS = ["recording_id", "abf_filename", "cell_tag", "protocol", "flag", "severity", "detail",
                  "suggested_action", "suggested_value", "allowed_actions",
                  "decision", "value", "note", "decided_by", "decided_on"]
-VALUE_REQUIRED = {"relabel", "bias_current", "rescale", "notch"}
+VALUE_REQUIRED = {"relabel", "bias_current", "rescale", "notch", "keep_sweeps", "keep_until_s"}
+MANUAL_FLAG = "manual"           # rows the user adds to the sheet (no flag from 01)
 NOISE_DEFAULTS = {"mains_Hz": 50.0, "mains_harmonics": 5, "mains_window_s": 1.0, "notch_Q": 30.0}
 
 
@@ -80,7 +84,8 @@ def choose_gain(median_mV: float, rules: dict) -> tuple[float | None, str]:
 
 
 def auto_resolve(recordings: pd.DataFrame, flags: pd.DataFrame, cfg: dict) -> pd.DataFrame:
-    """Resolve duplicated-voltage and gain flags where the rules allow it.
+    """Resolve duplicated-voltage and gain flags where the rules allow it, and exclude the
+    recordings rated Remove in the recording book (``book_quality_remove``).
 
     Returns one row per resolved flag: recording_id, flag, action, value, how.
     """
@@ -100,6 +105,9 @@ def auto_resolve(recordings: pd.DataFrame, flags: pd.DataFrame, cfg: dict) -> pd
                 rows.append((rid, f["flag"], "command_as_current", np.nan,
                              f"{family}: current = command waveform (telegraphed sensitivity as expected); "
                              f"command, not measured"))
+        elif f["flag"] == "book_quality_remove":
+            rows.append((rid, f["flag"], "exclude", np.nan,
+                         "rated Remove in the recording book: not analysed, not copied; the file stays in data/"))
         elif f["flag"] == "possible_gain_error" and pd.notna(f.get("value")):
             g, how = choose_gain(float(f["value"]), rules["possible_gain_error"])
             if g is not None:
@@ -109,9 +117,11 @@ def auto_resolve(recordings: pd.DataFrame, flags: pd.DataFrame, cfg: dict) -> pd
 
 # --------------------------------------------------------------------------- step 2: decision sheet
 def pending_flags(flags: pd.DataFrame, auto: pd.DataFrame) -> pd.DataFrame:
-    """Recording-level review/needs_fix flags that were not auto-resolved."""
+    """Recording-level review/needs_fix flags that were not auto-resolved. Recordings excluded
+    automatically (rated Remove in the book) get no rows: nothing is decided for them."""
     keys = set(zip(auto["recording_id"], auto["flag"]))
-    f = flags[(flags["recording_id"] != "") & flags["severity"].isin(ACTIONABLE)]
+    gone = set(auto.loc[auto["action"] == "exclude", "recording_id"])
+    f = flags[(flags["recording_id"] != "") & flags["severity"].isin(ACTIONABLE) & ~flags["recording_id"].isin(gone)]
     return f[[(r, fl) not in keys for r, fl in zip(f["recording_id"], f["flag"])]]
 
 
@@ -135,10 +145,17 @@ def rekey_decisions(sheet: pd.DataFrame, recordings: pd.DataFrame) -> tuple[pd.D
     by_name = recordings.groupby("abf_filename")["recording_id"].apply(list).to_dict()
     done, left = [], []
     for i, r in sheet.iterrows():
-        if not r["recording_id"] or r["recording_id"] in ids:
+        if r["recording_id"] in ids or not (r["recording_id"] or r["abf_filename"]):
             continue
-        cands = by_name.get(r["abf_filename"], [])
+        name = str(r["abf_filename"]).strip()
+        if name and not name.lower().endswith(".abf"):
+            name += ".abf"                         # a manual row may give the name without .abf
+        cands = by_name.get(name, [])
         if len(cands) == 1:
+            if not r["recording_id"]:
+                sheet.at[i, "abf_filename"] = name
+                sheet.at[i, "recording_id"] = cands[0]
+                continue                           # filling in a new manual row is not a re-key
             done.append(f"{r['recording_id']} -> {cands[0]} ({r['flag']})")
             sheet.at[i, "recording_id"] = cands[0]
         else:
@@ -175,21 +192,59 @@ def update_decision_sheet(pending: pd.DataFrame, recordings: pd.DataFrame, cfg: 
         r = info.loc[f["recording_id"]] if f["recording_id"] in info.index else {}
         txt = lambda key: "" if pd.isna(r.get(key, "")) else str(r.get(key, ""))   # empty Cell Tag etc.
         suggested_value = ""
-        if a["suggest"] == "relabel":
+        suggest = a["suggest"]
+        if suggest == "relabel":
             suggested_value = txt("abf_family")
-        elif a["suggest"] in ("bias_current", "rescale") and pd.notna(f.get("value")):
+        elif suggest in ("bias_current", "rescale") and pd.notna(f.get("value")):
             suggested_value = f"{float(f['value']):g}"
+        elif f["flag"] == "possible_cell_loss":
+            suggest, suggested_value = clip_suggestion(f.get("value"), r)
         new.append({"recording_id": f["recording_id"], "abf_filename": f["abf_filename"],
                     "cell_tag": txt("cell_tag"), "protocol": txt("abf_family"),
                     "flag": f["flag"], "severity": f["severity"], "detail": f["detail"],
-                    "suggested_action": a["suggest"], "suggested_value": suggested_value,
+                    "suggested_action": suggest, "suggested_value": suggested_value,
                     "allowed_actions": ", ".join(a["allowed"]),
                     "decision": "", "value": "", "note": "", "decided_by": "", "decided_on": ""})
     if new:
         sheet = pd.concat([sheet, pd.DataFrame(new, columns=SHEET_COLUMNS)], ignore_index=True)
+    sheet = complete_manual_rows(sheet, recordings, cfg)
     sheet = stamp_decisions(sheet, cfg.get("decided_by", ""))
     write_decision_sheet(sheet, path, cfg)
     return sheet, len(new)
+
+
+def clip_suggestion(value, rec) -> tuple[str, str]:
+    """Suggested (action, value) for a ``possible_cell_loss`` flag. 01 stores the suggested clip
+    in the flag's value: seconds to keep (single-sweep recordings) or the number of sweeps to keep
+    (episodic recordings); NaN when only a comment was found, 0 when the cell was lost in sweep 1."""
+    n = int(float(rec.get("sweep_count", 1) or 1)) if hasattr(rec, "get") else 1
+    action = "keep_sweeps" if n > 1 else "keep_until_s"
+    if value is None or pd.isna(value):
+        return action, ""
+    v = float(value)
+    if v <= 0:
+        return "exclude", ""
+    if n > 1:
+        return action, format_sweep_list(range(1, int(v) + 1))
+    return action, f"{v:g}"
+
+
+def complete_manual_rows(sheet: pd.DataFrame, recordings: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Fill the empty cells of rows the user added with flag ``manual`` (severity, cell tag,
+    protocol, allowed actions). Cells already filled in are never changed."""
+    sheet = sheet.copy()
+    info = recordings.set_index("recording_id")
+    allowed = ", ".join(cfg["actions"].get(MANUAL_FLAG, {"allowed": ["keep_sweeps", "keep_until_s", "exclude"]})["allowed"])
+    for i, r in sheet[sheet["flag"].astype(str).str.strip() == MANUAL_FLAG].iterrows():
+        rec = info.loc[r["recording_id"]] if r["recording_id"] in info.index else None
+        fill = {"severity": "review", "allowed_actions": allowed,
+                "cell_tag": "" if rec is None or pd.isna(rec.get("cell_tag")) else str(rec.get("cell_tag")),
+                "protocol": "" if rec is None or pd.isna(rec.get("abf_family")) else str(rec.get("abf_family")),
+                "detail": "added by hand"}
+        for col, val in fill.items():
+            if not str(r[col]).strip():
+                sheet.at[i, col] = val
+    return sheet
 
 
 def stamp_decisions(sheet: pd.DataFrame, initials: str, today: str | None = None) -> pd.DataFrame:
@@ -230,10 +285,14 @@ def write_decision_sheet(sheet: pd.DataFrame, path: Path, cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------- step 3: apply decisions
-def validate_decisions(sheet: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+def validate_decisions(sheet: pd.DataFrame, cfg: dict, recordings: pd.DataFrame | None = None) -> pd.DataFrame:
     """Check filled-in decisions. Returns the sheet with 'decision_status':
-    '' (not decided), 'ok', or 'invalid: <reason>'."""
+    '' (not decided), 'ok', or 'invalid: <reason>'. With ``recordings`` (01's recordings.csv),
+    clips are also checked against the recording: ``keep_sweeps`` only for episodic recordings
+    and within their sweep count, ``keep_until_s`` only for single-sweep recordings and
+    shorter than the recording."""
     sheet = sheet.copy()
+    rec = recordings.set_index("recording_id") if recordings is not None else None
     status = []
     for _, r in sheet.iterrows():
         d, v = str(r["decision"]).strip(), str(r["value"]).strip()
@@ -254,10 +313,38 @@ def validate_decisions(sheet: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             status.append(f"invalid: '{v}' is not a {'positive ' if d == 'rescale' else ''}number")
         elif d == "exclude" and not str(r["note"]).strip():
             status.append("invalid: 'exclude' needs a note (reason)")
+        elif d in ("keep_sweeps", "keep_until_s"):
+            status.append(_clip_status(d, v, r, rec))
         else:
             status.append("ok")
     sheet["decision_status"] = status
     return sheet
+
+
+def _clip_status(d: str, v: str, r, rec: pd.DataFrame | None) -> str:
+    """'ok' or 'invalid: ...' for a keep_sweeps / keep_until_s decision."""
+    info = rec.loc[r["recording_id"]] if rec is not None and r["recording_id"] in rec.index else None
+    n = int(info["sweep_count"]) if info is not None and pd.notna(info.get("sweep_count")) else None
+    if d == "keep_sweeps":
+        try:
+            sweeps = parse_sweep_list(v)
+        except ValueError as exc:
+            return f"invalid: keep_sweeps needs sweep numbers such as '1-2' or '1; 3' ({exc})"
+        if n is not None and n < 2:
+            return "invalid: keep_sweeps is for recordings with several sweeps; use keep_until_s"
+        if n is not None and max(sweeps) > n:
+            return f"invalid: the recording has {n} sweeps (got '{v}')"
+        if n is not None and len(sweeps) == n:
+            return "invalid: keep_sweeps keeps every sweep; use accept"
+        return "ok"
+    if not _is_number(v, positive=True):
+        return f"invalid: keep_until_s needs a positive number of seconds (got '{v}')"
+    if n is not None and n > 1:
+        return "invalid: keep_until_s is for single-sweep recordings; use keep_sweeps"
+    dur = float(info["total_duration_s"]) if info is not None and pd.notna(info.get("total_duration_s")) else None
+    if dur is not None and float(v.replace(",", ".")) >= dur:
+        return f"invalid: keep_until_s {v} s is not shorter than the recording ({dur:.0f} s); use accept"
+    return "ok"
 
 
 def _is_number(v: str, positive: bool = False) -> bool:
@@ -277,6 +364,14 @@ def resolve(recordings: pd.DataFrame, flags: pd.DataFrame, auto: pd.DataFrame,
     """
     auto_map = {(r.recording_id, r.flag): r for r in auto.itertuples()}
     dec_map = {(r["recording_id"], r["flag"]): r for _, r in sheet.iterrows()}
+    manual = sheet[(sheet["flag"].astype(str).str.strip() == MANUAL_FLAG)
+                   & sheet["recording_id"].isin(set(recordings["recording_id"]))]
+    if len(manual):                    # rows added by hand count as review issues of their recording
+        flags = pd.concat([flags, pd.DataFrame({
+            "recording_id": manual["recording_id"], "abf_filename": manual["abf_filename"], "flag": MANUAL_FLAG,
+            "severity": "review", "detail": manual["detail"].where(manual["detail"].astype(str).str.strip() != "",
+                                                                   "added by hand"), "value": np.nan})],
+            ignore_index=True)
     issues = []
     for _, f in flags.iterrows():
         key = (f["recording_id"], f["flag"])
@@ -302,6 +397,7 @@ def resolve(recordings: pd.DataFrame, flags: pd.DataFrame, auto: pd.DataFrame,
             row.update(resolution="pending", action="", action_value="", how="decision needed in decisions.xlsx")
         issues.append(row)
     issues = pd.DataFrame(issues)
+    issues = _conflicting_decisions(issues)
 
     status_rows = []
     for _, r in recordings.iterrows():
@@ -318,6 +414,21 @@ def resolve(recordings: pd.DataFrame, flags: pd.DataFrame, auto: pd.DataFrame,
                             **corrections_for(r, actions, noise_cfg),
                             "open_issues": "; ".join(mine.loc[mine["resolution"].isin(["pending", "invalid"]), "flag"])})
     return pd.DataFrame(status_rows), issues
+
+
+def _conflicting_decisions(issues: pd.DataFrame) -> pd.DataFrame:
+    """The same action with different values on two rows of one recording (e.g. relabel
+    spontaneous and relabel ramp) cannot both apply: those rows become invalid."""
+    if issues.empty:
+        return issues
+    issues = issues.copy()
+    acted = issues[issues["resolution"].isin(["auto_resolved", "decided"])]
+    for (rid, action), g in acted.groupby(["recording_id", "action"]):
+        values = {str(v).strip() for v in g["action_value"]}
+        if len(values) > 1:
+            issues.loc[g.index, "resolution"] = "invalid"
+            issues.loc[g.index, "how"] = f"conflicting {action} decisions for this recording: {', '.join(sorted(values))}"
+    return issues
 
 
 def corrections_for(rec: pd.Series, actions: dict, noise_cfg: dict | None = None) -> dict:
@@ -350,10 +461,161 @@ def corrections_for(rec: pd.Series, actions: dict, noise_cfg: dict | None = None
     if "notch" in actions:
         notch = {"notch_Hz": "; ".join(x.strip().replace(",", ".") for x in str(actions["notch"]).replace("|", ";").split(";")
                                        if x.strip()), "notch_Q": float(nz["notch_Q"])}
+    keep_sweeps = format_sweep_list(parse_sweep_list(actions["keep_sweeps"])) if "keep_sweeps" in actions else ""
+    keep_until = float(str(actions["keep_until_s"]).replace(",", ".")) if "keep_until_s" in actions else np.nan
     text = [f"{k}{' ' + str(v) if str(v) else ''}" for k, v in actions.items()]
     return {"family": family, "voltage_source": f"ADC{v_adc}" if v_adc is not None else "none",
             "current_source": current, "voltage_scale": scale, "bias_current_pA": bias, **mains, **notch,
-            "corrections": "; ".join(text)}
+            "keep_sweeps": keep_sweeps, "keep_until_s": keep_until, "corrections": "; ".join(text)}
+
+
+# --------------------------------------------------------------------------- step 4: review figures
+def review_trace(rec: dict, out_stem: Path, zoom_ms: float = 200.0, dpi: int = 110) -> Path:
+    """One PNG per ready recording: the trace as recorded (top) and as the analyses will read it
+    after the decisions (bottom): clip (removed part in grey), voltage rescaling and noise
+    correction. Relabel and bias current do not change the trace; they are written in the title.
+    With a noise correction, a ``zoom_ms`` window between spikes shows raw vs corrected.
+
+    ``rec``: a row of analysis_ready.csv merged with 01's recordings.csv (needs original_path,
+    clamp_mode, voltage_source, adc_kinds, label, abf_family, family, corrections)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .abf import clip_of, open_abf, standard_scale
+    from .noise import correct
+    from .utils import envelope
+
+    cc = rec.get("clamp_mode") == "current_clamp"
+    kinds = str(rec.get("adc_kinds", "")).split(" | ")
+    if cc and str(rec.get("voltage_source", "")).startswith("ADC"):
+        adc = int(str(rec["voltage_source"]).replace("ADC", ""))
+    else:
+        adc = next((i for i, k in enumerate(kinds) if k == "current"), 0)
+    abf = open_abf(rec["original_path"])
+    scale_u, unit = standard_scale(abf.adcUnits[adc])
+    fs = float(abf.dataRate)
+    keep, until = clip_of(rec)
+    vs = rec.get("voltage_scale")
+    vscale = float(vs) if cc and vs is not None and pd.notna(vs) else 1.0
+    raw = []
+    for s in range(abf.sweepCount):
+        abf.setSweep(s, channel=adc)
+        raw.append(np.asarray(abf.sweepY, dtype=float) * scale_u)
+    del abf
+    n = len(raw)
+    episodic = n > 1
+    kept = set(range(n)) if keep is None else set(keep)
+    after, zoom = [], None
+    for s, y in enumerate(raw):
+        t = np.arange(y.size) / fs
+        if s not in kept:
+            after.append(None)
+            continue
+        v = y * vscale
+        if cc and (pd.notna(rec.get("mains_Hz")) or str(rec.get("notch_Hz") or "").strip() not in ("", "nan")):
+            k = slice(None) if until is None else t <= until      # 04/07 correct only the kept part
+            v = v.copy()
+            v[k], _ = correct(t[k], v[k], rec)
+            if zoom is None:
+                zoom = _quiet_window(t, y * vscale, v, fs, zoom_ms, until)
+        after.append(v)
+
+    has_zoom = zoom is not None
+    fig = plt.figure(figsize=(10, 5.6 if not has_zoom else 7.6), constrained_layout=True)
+    g = fig.add_gridspec(3 if has_zoom else 2, 1, height_ratios=[1, 1, 0.9][: 3 if has_zoom else 2])
+    a0, a1 = fig.add_subplot(g[0]), fig.add_subplot(g[1])
+    ylab = f"{'Vm' if unit == 'mV' else 'I'} ({unit})"
+    for s, y in enumerate(raw):
+        t = np.arange(y.size) / fs
+        te, ye = envelope(t, y, 3000)
+        a0.plot(te, ye, color="k" if not episodic else plt.cm.viridis(s / max(n - 1, 1)), lw=0.5)
+        v = after[s]
+        if v is None:
+            a1.plot(te, ye, color="0.82", lw=0.5)                   # sweep removed by keep_sweeps
+            continue
+        te, ve = envelope(t, v, 3000)
+        if until is not None:
+            k = te <= until
+            a1.plot(te[~k], ve[~k], color="0.82", lw=0.5)
+            a1.plot(te[k], ve[k], color="k" if not episodic else plt.cm.viridis(s / max(n - 1, 1)), lw=0.5)
+            a1.axvline(until, color="#c2410c", lw=1.2, ls="--")
+        else:
+            a1.plot(te, ve, color="k" if not episodic else plt.cm.viridis(s / max(n - 1, 1)), lw=0.5)
+    a1.sharey(a0)
+    label, abf_fam, fam = (str(rec.get(k) or "") for k in ("label", "abf_family", "family"))
+    a0.set_title(f"{rec.get('abf_filename')} · as recorded · book label '{label}' · ABF: {abf_fam}"
+                 + (f" · {n} sweeps overlaid" if episodic else ""), loc="left", fontsize=9)
+    corr = [c.strip() for c in str(rec.get("corrections") or "").split(";")
+            if c.strip() and c.strip() != "accept" and not c.strip().startswith("bias_current")]
+    bias = rec.get("bias_current_pA")
+    a1.set_title(f"as analysed: {fam}" + (" · " + " · ".join(corr) if corr else " · no changes")
+                 + (f" · bias {float(bias):g} pA (not in the trace)" if bias is not None and pd.notna(bias) else ""),
+                 loc="left", fontsize=9, color="#c2410c" if corr else "k")
+    for a in (a0, a1):
+        a.set_ylabel(ylab)
+        a.spines[["top", "right"]].set_visible(False)
+    a1.set_xlabel("time in sweep (s)" if episodic else "time (s)")
+    if has_zoom:
+        a2 = fig.add_subplot(g[2])
+        tz, yz, vz = zoom
+        a2.plot(tz * 1e3, yz, color="0.6", lw=0.8, label="as recorded")
+        a2.plot(tz * 1e3, vz, color="k", lw=0.8, label="noise-corrected")
+        a2.set_xlabel("ms"); a2.set_ylabel(ylab); a2.legend(frameon=False, fontsize=8)
+        a2.set_title(f"{zoom_ms:g} ms between spikes", loc="left", fontsize=9)
+        a2.spines[["top", "right"]].set_visible(False)
+    out_stem = Path(out_stem)
+    out_stem.parent.mkdir(parents=True, exist_ok=True)
+    path = out_stem.with_suffix(".png")
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+    return path
+
+
+def _quiet_window(t, raw, corrected, fs, zoom_ms, until):
+    """(t, raw, corrected) of the first ``zoom_ms`` window (after 1 s, before ``until``) without a
+    fast rise (dV/dt > 10 mV/ms, i.e. no spike), or of the first window if there is none."""
+    n = max(2, int(zoom_ms * 1e-3 * fs))
+    end = raw.size if until is None else min(raw.size, int(until * fs))
+    steep = np.gradient(raw) * fs / 1e3 > 10
+    for a in range(min(int(fs), max(0, end - n)), max(1, end - n), n // 2):
+        if not steep[a:a + n].any():
+            break
+    else:
+        a = 0
+    return t[a:a + n] - t[a], raw[a:a + n], corrected[a:a + n]
+
+
+def review_figures(recordings: pd.DataFrame, status: pd.DataFrame, out: Path, which: str = "all",
+                   log=print) -> list[Path]:
+    """Write ``output/review_traces/<recording_id>.png`` (``review_trace``) for every ready
+    recording (``which = "all"``), only those with a change to the trace (``"changed"``: clip,
+    rescale, noise correction), or none (``"none"``). Figures of recordings that are no longer
+    ready are removed. Errors are logged per recording and never stop the run."""
+    folder = Path(out) / "review_traces"
+    if which == "none":
+        return []
+    ready = status[status["state"] == "ready"].merge(
+        recordings[[c for c in ("recording_id", "abf_filename", "original_path", "clamp_mode", "adc_kinds", "label",
+                                "abf_family") if c in recordings.columns]], on="recording_id")
+    if which == "changed":
+        changed = (ready["keep_sweeps"].astype(str).str.strip().isin(["", "nan"]) == False) \
+            | ready["keep_until_s"].notna() | ready["mains_Hz"].notna() \
+            | ~ready["notch_Hz"].astype(str).str.strip().isin(["", "nan"]) | (ready["voltage_scale"] != 1.0)
+        ready = ready[changed]
+    folder.mkdir(parents=True, exist_ok=True)
+    keep_ids = set(ready["recording_id"])
+    for f in folder.glob("*.png"):
+        if f.stem not in keep_ids:
+            f.unlink()
+    paths = []
+    for i, (_, r) in enumerate(ready.iterrows(), 1):
+        try:
+            paths.append(review_trace(r.to_dict(), folder / r["recording_id"]))
+        except Exception as exc:                  # a figure must never stop 02
+            log(f"review figure failed for {r['abf_filename']}: {exc!r}")
+    log(f"review figures: {len(paths)} in {folder}")
+    return paths
 
 
 # --------------------------------------------------------------------------- step 4: organise
@@ -392,7 +654,7 @@ def write_outputs(recordings: pd.DataFrame, status: pd.DataFrame, issues: pd.Dat
             columns={"destination_path": "sorted_path"}), on="recording_id", how="left")
     cols = ["recording_id", "cell_tag", "abf_filename", "family", "clamp_mode", "voltage_source", "current_source",
             "voltage_scale", "bias_current_pA", "mains_Hz", "mains_harmonics", "mains_window_s", "notch_Hz", "notch_Q",
-            "corrections", "sorted_path", "original_path", "sha256"]
+            "keep_sweeps", "keep_until_s", "corrections", "sorted_path", "original_path", "sha256"]
     ready = ready[[c for c in cols if c in ready.columns]].assign(analysis_run_id=run_id, package_version=__version__)
     paths = [out / "analysis_ready.csv", out / "issues_report.csv", out / "issues_report.md"]
     ready.to_csv(paths[0], index=False)

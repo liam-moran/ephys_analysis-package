@@ -5,7 +5,7 @@ This step calculates **Cm, Ra, Rt, Rm and tau** for every membrane-test recordin
 **Run step by step:** open `membrane-test.ipynb`. It first shows one recording in detail (chosen command channel, every pulse edge, fit figure), then analyses all of them.
 **Run all at once:** `python 03_ephys_membrane-test/run.py` (add `--overwrite`, or `--figures` for check plots).
 
-Input is `02_ephys_anomaly-fix/output/analysis_ready.csv`: only recordings whose problems are resolved, with `family = membrane_test`. Settings are in `config.yaml`.
+Input is `02_ephys_anomaly-fix/output/analysis_ready.csv`: only recordings whose problems are resolved, with `family = membrane_test`. Settings are in `config.yaml`. A **clip** decided in 02 (`keep_sweeps` / `keep_until_s`, e.g. after the cell was lost) is applied: only the kept sweeps are read, listed in the `clip` column as `sweeps_kept=…`.
 
 ## Output: `output/membrane_test_values.csv`
 

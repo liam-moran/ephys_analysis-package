@@ -19,7 +19,7 @@ For each **application** it gives:
 **Run all at once:** `python 07_ephys_timecourse/run.py` (add `--overwrite`; `--no-figures` skips the figures).
 
 **Inputs:**
-- `02_ephys_anomaly-fix/output/analysis_ready.csv`, with `family = modulation_timecourse`.
+- `02_ephys_anomaly-fix/output/analysis_ready.csv`, with `family = modulation_timecourse`. A **clip** decided in 02 (`keep_sweeps` / `keep_until_s`, e.g. after the cell was lost) is applied: only the kept seconds are read, and the recording is flagged `clipped_at=…s`. Tags after the clip (e.g. a washout after the cell was lost) are ignored (`tags_after_clip_ignored`); periods cut by the clip are flagged as short or missing, as usual.
 - `01_ephys_meta-org/output/recordings.csv`, for the recording-book columns `Drug 1`, `Drug 2`, … (used for the drug name only when the tag names no compound), `Drug Effects` and `Protocol Comments` (context only).
 
 ## Tags, applications and periods

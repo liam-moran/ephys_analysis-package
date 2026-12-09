@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .abf import first_adc_of_kind, open_abf, read_sweeps, readable_dacs, unit_kind
+from .abf import clip_flags, clip_of, first_adc_of_kind, open_abf, read_sweeps, readable_dacs, unit_kind
 
 
 # ===================================================================== membrane_test
@@ -379,8 +379,10 @@ def fast_component(mean, filter_hz, s: MTSettings) -> dict:
 
 
 # --------------------------------------------------------------------------- recording
-def analyse_recording(abf_path: Path | str, s: MTSettings, recording_id: str = "") -> tuple[pd.DataFrame, dict]:
-    """Analyse all sweeps of one membrane-test ABF. Returns (pulse_table, recording_info)."""
+def analyse_recording(abf_path: Path | str, s: MTSettings, recording_id: str = "",
+                      keep: list[int] | None = None) -> tuple[pd.DataFrame, dict]:
+    """Analyse all sweeps of one membrane-test ABF, or only the 0-based sweep indices in
+    ``keep`` (a clip decided in 02). Returns (pulse_table, recording_info)."""
     abf_path = Path(abf_path)
     info = {"recording_id": recording_id, "abf_filename": abf_path.name, "status": "ok", "note": ""}
     abf = open_abf(abf_path)
@@ -397,6 +399,8 @@ def analyse_recording(abf_path: Path | str, s: MTSettings, recording_id: str = "
     info.update(command_dac_name=abf.dacNames[dac], command_dac_unit=abf.dacUnits[dac])
     rows = []
     sweeps = read_sweeps(abf, adc, dac)
+    if keep is not None:
+        sweeps = [sw for sw in sweeps if sw.sweep in set(keep)]
     for sw in sweeps:
         for r in analyse_sweep(sw.time_s, sw.signal, sw.command, s):
             r.update(recording_id=recording_id, abf_filename=abf_path.name, sweep=sw.sweep)
@@ -476,7 +480,8 @@ def analyse_table(selection: pd.DataFrame, s: MTSettings, log=print, figures_dir
     rows = []
     for _, r in selection.iterrows():
         try:
-            pulses, info = analyse_recording(r["original_path"], s, r["recording_id"])
+            keep = clip_of(r)[0]                     # None unless 02 recorded keep_sweeps
+            pulses, info = analyse_recording(r["original_path"], s, r["recording_id"], keep)
         except Exception as exc:
             log(f"ERROR {r['abf_filename']}: {exc!r}")
             rows.append({"recording_id": r["recording_id"], "abf_filename": r["abf_filename"],
@@ -484,6 +489,8 @@ def analyse_table(selection: pd.DataFrame, s: MTSettings, log=print, figures_dir
             continue
         row = final_values(pulses, info)
         row["cell_tag"] = r.get("cell_tag")
+        if clip_flags(r):
+            row["clip"] = "; ".join(clip_flags(r))
         rows.append(row)
         log(f"{r['abf_filename']}: {row['n_valid_pulses']}/{row['n_pulses']} valid | Cm {row['Cm_pF']:.1f} pF | "
             f"Ra {row['Ra_MOhm']:.1f} MOhm (Clampex {row['Ra_clampex_MOhm']:.1f}) | Rt {row['Rt_MOhm']:.0f} MOhm | "

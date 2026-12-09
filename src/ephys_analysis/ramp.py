@@ -46,7 +46,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .abf import open_abf, read_sweeps
+from .abf import clip_flags, kept_sweeps, open_abf, read_sweeps
 from .baseline import AP_FEATURES, save_figure
 from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_attenuated, detect_spikes, spike_mask, spike_waveforms
 from .noise import correct as correct_noise
@@ -226,6 +226,10 @@ def load_ramp(row: pd.Series | dict, s: RampSettings) -> dict:
     adc = int(str(row.get("voltage_source") or "ADC0").replace("ADC", ""))
     dac = int(src.replace("command_DAC", "")) if src.startswith("command_DAC") else (1 if len(abf.dacUnits) > 1 else 0)
     sweeps = read_sweeps(abf, adc, dac)
+    keep = kept_sweeps(len(sweeps), row)           # all, unless 02 recorded keep_sweeps
+    sweeps = [sweeps[i] for i in keep]
+    if not sweeps:
+        raise ValueError("no sweeps left after keep_sweeps")
     scale = row.get("voltage_scale")
     scale = float(scale) if scale is not None and pd.notna(scale) else 1.0
     bias = row.get("bias_current_pA")
@@ -233,7 +237,7 @@ def load_ramp(row: pd.Series | dict, s: RampSettings) -> dict:
     segs = [ramp_segments(sw.command, s.command_tol_pA) for sw in sweeps]
     if all(x is None for x in segs):
         raise ValueError("no positive ramp found in the command waveform")
-    flags = (["bias_current"] if bias else []) + (["current_from_command"] if src.startswith("command_DAC") else [])
+    flags = clip_flags(row) + (["bias_current"] if bias else []) + (["current_from_command"] if src.startswith("command_DAC") else [])
     if any(x is not None and x["neg_start"] is None for x in segs):
         flags.append("no_negative_ramp")
     s0 = next(x for x in segs if x is not None)

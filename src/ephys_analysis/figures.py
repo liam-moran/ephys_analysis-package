@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .abf import clip_of
 from .baseline import read_voltage, save_figure
 from .cell_overview import CLASS_COLOURS, _order
 from .drug_stats import CAVEAT
@@ -506,7 +507,7 @@ def fig_timecourse(condition: str, apps: pd.DataFrame, example_row: dict | None,
         a = apps[apps["recording_id"] == example_row["recording_id"]].iloc[0]
         sc = example_row.get("voltage_scale")
         t, v, _ = read_voltage(example_row["original_path"], example_row.get("voltage_source") or "ADC0",
-                               float(sc) if sc is not None and pd.notna(sc) else 1.0)
+                               float(sc) if sc is not None and pd.notna(sc) else 1.0, *clip_of(example_row))
         from .noise import correct as correct_noise
         v, _ = correct_noise(t, v, example_row)
         te, ve = envelope(t - a["drug_tag_s"], v, 6000)
@@ -616,7 +617,7 @@ def fig_examples(examples: dict, labels: pd.DataFrame, step_settings, ramp_setti
             continue
         sc = row.get("voltage_scale")
         t, v, _ = read_voltage(row["original_path"], row.get("voltage_source") or "ADC0",
-                               float(sc) if sc is not None and pd.notna(sc) else 1.0)
+                               float(sc) if sc is not None and pd.notna(sc) else 1.0, *clip_of(row))
         from .noise import correct as correct_noise
         v, _ = correct_noise(t, v, row)            # same noise correction as the analysis (if any)
         m = t >= t[-1] - spont_s

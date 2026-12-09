@@ -135,6 +135,20 @@ def check_data(repo: Path, log=lambda *_: None) -> list[tuple[str, str]]:
                 "book columns: " + ("all present" if not miss else
                 f"missing {', '.join(miss)} (rename in the book, or set recording_book.columns in the 01 config)")))
 
+    qcol, qvals = cols.get("quality"), b.get("quality_values") or {}
+    if qcol and qcol in book.columns:
+        rated = book[qcol].dropna().astype(str).str.strip()
+        rated = rated[rated != ""]
+        known = {str(w).strip().lower(): k for k, ws in qvals.items() for w in ws}
+        counts = Counter(known.get(v.lower(), "other") for v in rated)
+        odd = sorted({v for v in rated if v.lower() not in known})
+        res.append((WARN if odd else OK,
+                    f"recording quality ({qcol}): " + ", ".join(f"{k} {counts[k]}" for k in ("good", "unsure", "remove") if counts[k])
+                    + f"; {len(book) - len(rated)} rows not rated. Remove = excluded automatically, Unsure = a row on the decision sheet"
+                    + (f". Unknown values (handled as not rated): {', '.join(odd)}" if odd else "")))
+    elif qcol:
+        res.append((OK, f"recording quality: no '{qcol}' column in the book (optional)"))
+
     book = book[book[b["key_column"]].map(normalise_key) != ""]
     bkeys = Counter(book[b["key_column"]].map(normalise_key))
     dups = [k for k, n in bkeys.items() if n > 1]

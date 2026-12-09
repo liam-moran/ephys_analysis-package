@@ -4,14 +4,14 @@ Shared code for all subprojects: `src/ephys_analysis/`. It is deliberately flat,
 
 | Module | Contents |
 |---|---|
-| `abf.py` | read ABFs (pyABF); channel roles from units; unit conversion; command-waveform summaries |
+| `abf.py` | read ABFs (pyABF); channel roles from units; unit conversion; command-waveform summaries; clip helpers (`clip_of`, `kept_sweeps`, `clip_flags`) for the `keep_sweeps` / `keep_until_s` decided in 02 |
 | `metadata.py` | recording book (auto-detection), per-ABF metadata, content-based `recording_id`, identical copies, ABF-to-book matching, cell table |
 | `check.py` | read-only preflight check, `python -m ephys_analysis.check`: environment, data folder, book, matching, stale decisions |
 | `classification.py` | protocol classification from ABF evidence; verified copy-sorting |
-| `anomalies.py` | flags: recording-book, amplifier-header and signal checks |
+| `anomalies.py` | flags: recording-book, amplifier-header and signal checks, including a lost cell (`possible_cell_loss`: book comment and/or voltage) |
 | `noise.py` | 01 noise QC (spectrum, RMS, mains, low-frequency peaks, artefacts; spectrum figure) and the noise corrections decided in 02 (`correct`: mains sinusoid removal, notch), applied by 04–07 |
 | `meta_org.py` | 01 step functions (inventory, match book, classify, check, save) |
-| `anomaly_fix.py` | 02 step functions (auto-resolve, decision sheet, resolve, organise, report) |
+| `anomaly_fix.py` | 02 step functions (auto-resolve, decision sheet incl. rows added by hand, resolve, review figures, organise, report) |
 | `membrane_test.py` | Clampex membrane-test algorithm; optional check figure |
 | `spikes.py` | shared AP detection, per-spike waveform features, attenuated (non-spike) events |
 | `baseline.py` | 04 baseline: analysis window, silent / tonic, Vm, rate, ISI CV, AP waveform summary; detection figure |

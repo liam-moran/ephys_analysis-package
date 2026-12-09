@@ -19,6 +19,16 @@ recording_book:
     slice: Slice
     date: Date Recorded                # compared with the ABF date
     protocol: Protocol                 # the label compared with the protocol found in the ABF
+    quality: Recoring Quality          # optional: your rating of the recording (spelled as in the book)
+  # What the quality ratings mean (case ignored; empty = not rated, handled as usual):
+  #   remove  excluded automatically in 02; nothing else is done with the file in 01-10
+  #           (no noise QC, no other checks, no copy, no analysis). The file stays in data/.
+  #   unsure  flagged book_quality_unsure (review): one extra row on 02's decision sheet
+  #   good    handled as usual
+  quality_values:
+    remove: [remove]
+    unsure: [unsure]
+    good: [good]
   sheets:                              # role: sheet name
     recording_log: Recording Log
     slices: Slices
@@ -35,6 +45,17 @@ anomalies:
   voltage_max_span_mV: 300             # 1st-99th percentile span
   typical_rmp_mV: -60                  # only used to report an approximate scaling factor
   min_sample_rate_Hz: 5000
+  # Lost cell (current clamp): 1 s window medians of the voltage. Flagged (possible_cell_loss, review)
+  # only when the change lasts until the END of the recording, so responses that recover are not flagged.
+  cell_loss:
+    window_s: 1.0
+    near_zero_mV: -10            # every window from the onset on above this: electrode in the bath / seal gone
+    depolarisation_mV: 10        # ... or at least this far above the median of the reference_s before the onset
+    reference_s: 20
+    depolarisation_families: [spontaneous, current_steps, ramp]   # not timecourses: a drug may depolarise to the end
+    spike_drop_mV: 10            # depolarised counts only if the spikes after it peak this much lower than before (or below 0 mV)
+    min_lost_s: 5                # the lost part must last at least this long
+    margin_s: 5                  # suggested keep_until_s = onset - margin (single-sweep recordings)
 
 # --------------------------------------------------------------------------- noise (spectral QC)
 # src/ephys_analysis/noise.py. Measured on quiet stretches (command at holding, spikes removed).
@@ -80,6 +101,9 @@ expected:
   baseline_families: [spontaneous, modulation_timecourse]
   # Recording-book comments that may mention current set on the amplifier (not visible in the ABF).
   book_comment_columns: [Protocol Comments, Cell Health & Problems]
+  # Recording-book comments that say the cell was lost (whole words, case ignored) -> possible_cell_loss
+  cell_loss_comment:
+    keywords: [lost, lose, losing, died, dying, dead, blew, blown]
   current_comment:
     value_regex: '([+-]?\s?\d+(?:\.\d+)?)\s*pA'
     keywords: [inject, holding, bias, hyperpolaris, hyperpolariz, depolaris, depolariz]

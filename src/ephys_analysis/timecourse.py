@@ -49,6 +49,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .abf import clip_flags, clip_of
 from .baseline import BaselineSettings, baseline_features, read_voltage, save_figure
 from .noise import correct as correct_noise
 from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_spikes, spike_mask
@@ -293,12 +294,16 @@ def load_recording(row: pd.Series | dict, s: TimecourseSettings, book_row: dict 
     its drug applications."""
     row = dict(row)
     scale = row.get("voltage_scale")
+    keep, until = clip_of(row)                     # only if 02 recorded a clip
     t, v, abf = read_voltage(row["original_path"], row.get("voltage_source") or "ADC0",
-                             scale if scale is not None and pd.notna(scale) else 1.0)
+                             scale if scale is not None and pd.notna(scale) else 1.0, keep, until)
     v, noise_done = correct_noise(t, v, row)       # only if 02 recorded a noise correction
     duration = float(t[-1] - t[0])
     events, flags = parse_tags(abf.tagTimesSec, abf.tagComments, s)
-    flags = list(noise_done) + flags
+    flags = list(noise_done) + clip_flags(row) + flags
+    if until is not None and any(e["t_s"] > duration for e in events):
+        flags.append("tags_after_clip_ignored")   # e.g. a washout after the cell was lost
+        events = [e for e in events if e["t_s"] <= duration]
     apps = build_applications(events, duration, s)
     name_applications(apps, book_row, str(abf.protocol), s)
     bias = row.get("bias_current_pA")

@@ -73,9 +73,15 @@ def noise(recordings: pd.DataFrame, classification: pd.DataFrame, cfg: dict, out
     quiet stretches, RMS noise, mains harmonics, low-frequency (pump) peaks, brief transient
     artefacts. Saves one spectrum figure per recording (``output/noise_spectra/``) when ``out``
     is given. Returns (noise table, noise flags)."""
+    from .anomalies import book_quality
     s = NoiseSettings.from_config(cfg.get("noise"))
     figs = None if out is None else Path(out) / "noise_spectra"
-    tab, rows = noise_table(recordings, classification, s, figs, tuple(cfg.get("figure_formats", ["png", "svg"])), log)
+    removed = recordings.apply(lambda r: r.get("match_status") == "matched" and book_quality(r.to_dict(), cfg) == "remove",
+                               axis=1) if len(recordings) else pd.Series(dtype=bool)
+    if removed.any():
+        log(f"noise: {int(removed.sum())} recordings rated Remove in the recording book are skipped")
+    tab, rows = noise_table(recordings[~removed] if removed.any() else recordings, classification, s, figs,
+                            tuple(cfg.get("figure_formats", ["png", "svg"])), log)
     from .anomalies import FLAG_COLUMNS
     return tab, pd.DataFrame(rows, columns=FLAG_COLUMNS)
 

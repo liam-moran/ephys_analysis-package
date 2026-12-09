@@ -63,6 +63,8 @@ Every flag has a **severity**:
 |---|---|---|---|
 | Recording book | each ABF has exactly one Recording Log row | `book_unmatched_abf`, `book_duplicate_book_entry`, `book_duplicate_filename` | review |
 | Recording book | Cell Tag present | `missing_cell_tag` | review |
+| Recording book | quality rating (`Recoring Quality`) is not **Remove**: a Remove recording gets only this flag; nothing else is checked or measured (no noise QC), and 02 excludes it | `book_quality_remove` | review (resolved in 02) |
+| Recording book | quality rating is not **Unsure**: an Unsure recording gets this flag on top of its others, i.e. one extra row on 02's decision sheet | `book_quality_unsure` | review |
 | Recording book | file name and Recording Name identical (not only after reading repeated underscores as one) | `book_name_normalised` | info |
 | Recording book | only one recording book in `data/` (else the newest is used) | `other_recording_books` | info |
 | Files | no byte-identical copies under `data/` (copies are counted once) | `duplicate_file_copy` | info |
@@ -76,6 +78,7 @@ Every flag has a **severity**:
 | ABF header + command | baseline protocols (spontaneous, timecourse) inject 0 pA: holding and command are 0 | `baseline_not_zero_current` | needs_fix |
 | Signal | current clamp records a current channel, not the same voltage twice (correlation ≥ 0.90) | `duplicated_voltage_no_current` | needs_fix |
 | Signal | current-clamp voltage is physiological (median −120…20 mV; 1–99 % span ≤ 300 mV); otherwise a gain error such as ~20× | `possible_gain_error` | needs_fix |
+| Signal + book | the cell was not lost part-way: no book comment saying so (`lost`, `died`, `dead`, …) and, in current clamp, the voltage does not go to ~0 mV, or stay ≥ 10 mV depolarised with shrinking spikes, until the end (see "Lost cell" below) | `possible_cell_loss` | review |
 | ABF | file readable, units known, sampling rate ≥ 5 kHz | `unreadable_file`, `unknown_channel_units`, `low_sample_rate` | needs_fix / review |
 | Notes | drug tag in a spontaneous file; recording-book rows without an ABF | `protocol_note`, `book_rows_without_abf` | info |
 | Noise | mains hum (50 Hz + harmonics, peak-to-peak) below the review level (current clamp 1 mV, voltage clamp 10 pA) | `mains_noise` | info / review |
@@ -87,6 +90,41 @@ Every flag has a **severity**:
 A recording's `status` is its worst flag.
 
 **Limitation:** a current set on the amplifier itself (front panel or Commander "holding") is **not** stored in the ABF. It can only be detected through recording-book comments, so always note it in the book.
+
+## Recording quality (from the book)
+
+The Recording Log may rate each recording in a quality column (`recording_book.columns.quality`, here
+`Recoring Quality`, spelled as in the book). Values (case ignored, `recording_book.quality_values`):
+
+| Rating | What happens |
+|---|---|
+| **Remove** | Catalogued (inventory, SHA-256), flagged `book_quality_remove`, and **nothing else**: no noise QC, no other checks. 02 excludes it automatically: no decision-sheet rows, no copy, no review figure, no analysis. The file is kept in `data/` for future reference. |
+| **Unsure** | Flagged `book_quality_unsure` (review) with the book comments: one extra row on 02's decision sheet, on top of the recording's other problems. |
+| **Good** or empty | Handled as usual. |
+
+The preflight check (`python -m ephys_analysis.check`) reports how many recordings have each rating, and any
+value it does not know (handled as not rated).
+
+## Lost cell
+
+A recording in which the cell was lost part-way can still be used up to that point: 02 can **clip** it
+(`keep_sweeps` / `keep_until_s`). 01 flags `possible_cell_loss` (review) when:
+
+- **a recording-book comment** says so (`expected.cell_loss_comment.keywords`: lost, died, dead, …, as whole words), and/or
+- **the voltage** (current clamp; 1 s window medians, `anomalies.cell_loss` in `config.yaml`):
+  - stays above **−10 mV** from some point until the end (electrode in the bath, seal gone), or
+  - stays **≥ 10 mV above** the median of the 20 s before it until the end, **and** the spikes after it peak
+    ≥ 10 mV lower than before (or below 0 mV). Only in spontaneous, steps and ramp recordings: in a timecourse a
+    drug may depolarise the cell until the end. A cell that depolarises and keeps firing full action potentials
+    (e.g. a holding current switched off) is not flagged.
+
+Both need ≥ 5 s until the end, so responses that recover are never flagged. The flag's `value` is the suggested
+clip: seconds to keep (single sweep: onset − 5 s), or the number of complete sweeps before the loss (episodic);
+`0` when there was no cell from the start; empty for a comment alone. The voltage values are as recorded (no
+liquid-junction correction).
+
+On this dataset (183 current-clamp recordings): 17 flagged, 9 with voltage evidence; every voltage hit was
+checked by eye.
 
 ## Noise check
 

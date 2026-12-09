@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .abf import open_abf, standard_scale
+from .abf import clip_flags, clip_of, open_abf, standard_scale
 from .noise import correct as correct_noise
 from .spikes import SPIKE_COLUMNS, SpikeSettings, detect_spikes, isi_stats, spike_mask, spike_waveforms
 from .utils import envelope
@@ -55,11 +55,14 @@ class BaselineSettings:
 
 
 # --------------------------------------------------------------------------- reading
-def read_voltage(abf_path: Path | str, voltage_source: str = "ADC0", voltage_scale: float = 1.0):
+def read_voltage(abf_path: Path | str, voltage_source: str = "ADC0", voltage_scale: float = 1.0,
+                 keep_sweeps: list[int] | None = None, keep_until_s: float | None = None):
     """Continuous voltage trace (mV) of one recording, with the 02 corrections applied.
 
     ``voltage_source`` is 'ADCn' from analysis_ready.csv; ``voltage_scale`` multiplies the
     signal (gain correction). Episodic files are joined end to end (flagged by the caller).
+    Clipping decided in 02 (``abf.clip_of``): ``keep_sweeps`` (0-based indices) reads only those
+    sweeps; ``keep_until_s`` keeps samples with t <= keep_until_s (time from the start).
     Returns (t_s, v_mV, abf).
     """
     abf = open_abf(abf_path)
@@ -68,13 +71,18 @@ def read_voltage(abf_path: Path | str, voltage_source: str = "ADC0", voltage_sca
     if unit != "mV":
         raise ValueError(f"ADC{adc} has unit '{abf.adcUnits[adc]}', not a voltage")
     ts, vs, offset = [], [], 0.0
-    for s in range(abf.sweepCount):
+    sweeps = range(abf.sweepCount) if keep_sweeps is None else [s for s in keep_sweeps if 0 <= s < abf.sweepCount]
+    for s in sweeps:
         abf.setSweep(s, channel=adc)
         t = np.asarray(abf.sweepX, dtype=float)
         ts.append(t + offset)
         vs.append(np.asarray(abf.sweepY, dtype=float) * unit_scale * float(voltage_scale))
         offset = ts[-1][-1] + (t[1] - t[0])
-    return np.concatenate(ts), np.concatenate(vs), abf
+    t, v = np.concatenate(ts), np.concatenate(vs)
+    if keep_until_s is not None:
+        keep = t <= float(keep_until_s)
+        t, v = t[keep], v[keep]
+    return t, v, abf
 
 
 def analysis_window(t: np.ndarray, s: BaselineSettings) -> tuple[np.ndarray, list[str]]:
@@ -152,10 +160,11 @@ def load_window(row: pd.Series | dict, bs: BaselineSettings) -> dict:
     context for the feature table) and flags (recording-level)."""
     row = dict(row)
     scale = row.get("voltage_scale")
+    keep, until = clip_of(row)                     # only if 02 recorded a clip
     t, v, abf = read_voltage(row["original_path"], row.get("voltage_source") or "ADC0",
-                             scale if scale is not None and pd.notna(scale) else 1.0)
+                             scale if scale is not None and pd.notna(scale) else 1.0, keep, until)
     v, noise_done = correct_noise(t, v, row)       # only if 02 recorded a noise correction
-    flags = list(noise_done)
+    flags = list(noise_done) + clip_flags(row)
     if abf.sweepCount > 1:
         flags.append("episodic_sweeps_joined")
     bias = row.get("bias_current_pA")
