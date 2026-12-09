@@ -94,10 +94,24 @@ class DacSummary:
 
 def _plateaus(cmd: np.ndarray, holding: float, tol: float) -> list[tuple[int, int, float]]:
     """Contiguous runs where the command departs from ``holding`` by more than ``tol``."""
-    active = np.abs(cmd - holding) > tol
-    edges = np.diff(np.r_[False, active, False].astype(int))
+    d = cmd - holding                 # |cmd - holding| in place: one temporary, not two
+    np.abs(d, out=d)
+    active = d > tol
+    del d
+    edges = np.diff(np.r_[False, active, False].astype(np.int8))   # -1 / 0 / +1
     starts, stops = np.where(edges == 1)[0], np.where(edges == -1)[0]
     return [(int(a), int(b), float(np.median(cmd[a:b]))) for a, b in zip(starts, stops)]
+
+
+def _more_distinct_than(cmd: np.ndarray, limit: int, decimals: int = 3, block: int = 1_000_000) -> bool:
+    """``np.unique(np.round(cmd, decimals)).size > limit``, worked out in blocks and stopped as
+    soon as the answer is known, so a long command is never rounded and sorted all at once."""
+    seen = np.array([], dtype=float)
+    for a in range(0, cmd.size, block):
+        seen = np.unique(np.concatenate([seen, np.unique(np.round(cmd[a:a + block], decimals))]))
+        if seen.size > limit:
+            return True
+    return False
 
 
 def summarise_dac(abf, dac: int, flat_tol: dict | None = None) -> DacSummary:
@@ -126,11 +140,13 @@ def summarise_dac(abf, dac: int, flat_tol: dict | None = None) -> DacSummary:
         maxs.append(float(cmd.max()))
         holding = float(cmd[0])
         dev = cmd - holding
-        amps.append(float(dev[np.argmax(np.abs(dev))]))
+        np.abs(dev, out=dev)                          # largest deviation from holding ...
+        amps.append(float(cmd[int(np.argmax(dev))] - holding))   # ... with its sign
+        del dev
         if s == 0:
             durations = [(b - a) / abf.dataRate for a, b, _ in _plateaus(cmd, holding, tol)]
         # A ramp: many distinct command values within a single sweep.
-        if np.unique(np.round(cmd, 3)).size > 20:
+        if not has_ramp and _more_distinct_than(cmd, 20):
             has_ramp = True
     if any(t.lower() == "ramp" for t in epoch_types):
         has_ramp = True

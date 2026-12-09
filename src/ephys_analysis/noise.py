@@ -32,6 +32,7 @@ Never applied by default, never written to the ABF.
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -39,7 +40,7 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
-from .abf import open_abf, readable_dacs, read_sweeps, unit_kind
+from .abf import open_abf, readable_dacs, standard_scale, unit_kind
 
 
 @dataclass
@@ -78,47 +79,100 @@ def quiet_mask(command: np.ndarray, fs: float, guard_s: float, tol: float | None
     c = np.asarray(command, dtype=float)
     span = float(np.ptp(c)) if c.size else 0.0
     tol = tol if tol is not None else max(1e-6, 1e-3 * span)
-    at_hold = np.abs(c - c[0]) <= tol
+    d = c - c[0]                      # |c - c[0]| computed in place: one temporary, not two
+    np.abs(d, out=d)
+    at_hold = d <= tol
+    del d
     g = int(round(guard_s * fs))
     if g > 0 and not at_hold.all():
-        changed = np.flatnonzero(np.diff(at_hold.astype(int)) != 0) + 1
+        changed = np.flatnonzero(np.diff(at_hold.astype(np.int8)) != 0) + 1
         for i in changed:
             at_hold[i:i + g] = False
     return at_hold
+
+
+def _steep_rises(v: np.ndarray, scale: float, threshold: float, block: int = 1_000_000) -> np.ndarray:
+    """Indices where ``np.gradient(v) * scale > threshold``, computed in blocks with the same
+    arithmetic as np.gradient (central differences / 2 inside, one-sided at the two ends), so a
+    full-length derivative is never held."""
+    n = v.size
+    if n < 2:
+        return np.flatnonzero(np.gradient(v) * scale > threshold) if n else np.array([], int)
+    out = []
+    for a in range(0, n, block):
+        b = min(n, a + block)
+        lo, hi = max(a, 1), min(b, n - 1)          # interior samples of this block
+        d = np.empty(b - a)
+        if hi > lo:
+            d[lo - a:hi - a] = (v[lo + 1:hi + 1] - v[lo - 1:hi - 1]) / 2.0
+        if a == 0:
+            d[0] = v[1] - v[0]
+        if b == n:
+            d[-1] = v[-1] - v[-2]
+        d *= scale
+        out.append(np.flatnonzero(d > threshold) + a)
+    return np.concatenate(out)
 
 
 def spike_free(v: np.ndarray, fs: float, before_ms: float, after_ms: float, dvdt_mV_ms: float = 10.0) -> tuple[np.ndarray, np.ndarray]:
     """(v with spikes replaced by linear interpolation, mask of the replaced samples). Spikes are
     found from dV/dt > ``dvdt_mV_ms`` and removed from ``before_ms`` to ``after_ms`` around."""
     v = np.asarray(v, dtype=float)
-    dv = np.gradient(v) * fs / 1e3
-    hits = np.flatnonzero(dv > dvdt_mV_ms)
+    hits = _steep_rises(v, fs / 1e3, dvdt_mV_ms)
     mask = np.zeros(v.size, bool)
     b, a = int(before_ms * fs / 1e3), int(after_ms * fs / 1e3)
     for i in hits:
         mask[max(0, i - b):i + a] = True
     out = v.copy()
-    if mask.any() and (~mask).sum() > 1:
-        idx = np.arange(v.size)
-        out[mask] = np.interp(idx[mask], idx[~mask], v[~mask])
+    n_kept = v.size - int(np.count_nonzero(mask))
+    if n_kept < v.size and n_kept > 1:
+        # Same result as np.interp(idx[mask], idx[~mask], v[~mask]) over the whole trace, done
+        # one removed stretch at a time from its two neighbouring kept samples (at the edges:
+        # the nearest kept sample), so no full-length index arrays are needed.
+        for run in segments_of(mask, 1):
+            xp, fp = [], []
+            if run.start > 0:
+                xp.append(run.start - 1)
+                fp.append(v[run.start - 1])
+            if run.stop < v.size:
+                xp.append(run.stop)
+                fp.append(v[run.stop])
+            out[run] = np.interp(np.arange(run.start, run.stop), xp, fp)
     return out, mask
 
 
 def segments_of(mask: np.ndarray, min_len: int) -> list[slice]:
     """Contiguous True stretches of at least ``min_len`` samples."""
     m = np.concatenate([[False], np.asarray(mask, bool), [False]])
-    d = np.diff(m.astype(int))
+    d = np.diff(m.astype(np.int8))     # -1 / 0 / +1: int8 is enough (8x less memory than int)
     starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
     return [slice(a, b) for a, b in zip(starts, ends) if b - a >= min_len]
 
 
-def welch_average(segments: list[np.ndarray], fs: float, nperseg: int) -> tuple[np.ndarray, np.ndarray]:
-    """Welch PSD (density, Hann) of each segment (linear trend removed), averaged weighted by length."""
+def welch_average(segments: list[np.ndarray], fs: float, nperseg: int,
+                  max_windows: int = 64) -> tuple[np.ndarray, np.ndarray]:
+    """Welch PSD (density, Hann) of each segment (linear trend removed), averaged weighted by length.
+
+    A long segment is passed to ``signal.welch`` in blocks of at most ``max_windows`` whole Welch
+    windows (same window positions, 50 % overlap) and the block means are combined into the mean
+    over all windows: the same spectrum, without holding every window of a long recording at once.
+    """
     acc, w, f = None, 0, None
+    step = nperseg - nperseg // 2     # scipy's default overlap: nperseg // 2
     for x in segments:
         if x.size < nperseg:
             continue
-        f, p = signal.welch(x, fs=fs, nperseg=nperseg, detrend="linear")
+        n_win = (x.size - nperseg) // step + 1
+        if n_win <= max_windows:
+            f, p = signal.welch(x, fs=fs, nperseg=nperseg, detrend="linear")
+        else:
+            total = None
+            for k0 in range(0, n_win, max_windows):
+                k1 = min(n_win, k0 + max_windows)
+                f, pb = signal.welch(x[k0 * step:(k1 - 1) * step + nperseg], fs=fs, nperseg=nperseg,
+                                     detrend="linear")
+                total = pb * (k1 - k0) if total is None else total + pb * (k1 - k0)
+            p = total / n_win
         acc = p * x.size if acc is None else acc + p * x.size
         w += x.size
     if acc is None:
@@ -170,11 +224,19 @@ def artefact_events(x: np.ndarray, fs: float, k: float, window_ms: float, exclud
 
     n = max(3, int(round(window_ms * fs / 1e3)) | 1)
     x = np.asarray(x, dtype=float)
-    resid = x - median_filter(x, size=n, mode="nearest")
-    mad = float(np.median(np.abs(resid - np.median(resid)))) * 1.4826
+    resid = median_filter(x, size=n, mode="nearest")
+    np.subtract(x, resid, out=resid)            # resid = x - running median, in place
+    tmp = resid.copy()
+    med = np.median(tmp, overwrite_input=True)  # = np.median(resid), using tmp as scratch space
+    np.subtract(resid, med, out=tmp)
+    np.abs(tmp, out=tmp)
+    mad = float(np.median(tmp, overwrite_input=True)) * 1.4826
     if mad <= 0:
         return 0
-    hit = np.abs(resid) > max(k * mad, min_amp)
+    np.abs(resid, out=tmp)
+    del resid
+    hit = tmp > max(k * mad, min_amp)
+    del tmp
     if exclude is not None:
         hit &= ~exclude
     if not hit.any():
@@ -200,19 +262,24 @@ def noise_metrics(path, clamp_mode: str, command_dac: int | None, s: NoiseSettin
     dac = command_dac if command_dac in dacs else (dacs[0] if dacs else None)
     guard = s.guard_cc_s if want == "voltage" else s.guard_vc_s
     segs, n_art, minutes, total_s = [], 0, 0.0, 0.0
-    if dac is not None:
-        sweeps = [(sw.signal, sw.command) for sw in read_sweeps(abf, adc, dac)]
-    else:                       # no readable command: every sample counts as holding
-        from .abf import standard_scale
-        sc, _ = standard_scale(abf.adcUnits[adc])
-        sweeps = []
-        for k in range(abf.sweepCount):
-            abf.setSweep(k, channel=adc)
-            y = np.asarray(abf.sweepY, float) * sc
-            sweeps.append((y, np.zeros(y.size)))
-    for sig, cmd in sweeps:
-        x = np.asarray(sig, dtype=float)
+    # One sweep at a time (as read_sweeps, without its time axis), so only the current sweep's
+    # signal and command are held; the file's data are released once the last sweep is read.
+    s_scale, _ = standard_scale(abf.adcUnits[adc])
+    c_scale = standard_scale(abf.dacUnits[dac])[0] if dac is not None else None
+    n_sweeps = abf.sweepCount
+    for k in range(n_sweeps):
+        if dac is not None:
+            abf.setSweep(k, channel=dac)
+            cmd = np.asarray(abf.sweepC, dtype=float) * c_scale
+        abf.setSweep(k, channel=adc)
+        x = np.asarray(abf.sweepY, dtype=float) * s_scale
+        if dac is None:         # no readable command: every sample counts as holding
+            cmd = np.zeros(x.size)
+        if k == n_sweeps - 1:
+            del abf
+            gc.collect()        # pyABF objects reference themselves: free their data now
         q = quiet_mask(cmd, fs, guard)
+        del cmd
         spk = np.zeros(x.size, bool)
         if want == "voltage":
             x, spk = spike_free(x, fs, *s.spike_exclude_ms)
